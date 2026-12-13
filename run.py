@@ -3,8 +3,8 @@
 Fetches listings from bostad.stockholm.se, applies user-defined filters,
 tracks seen listings in JSON files, and sends notifications via SMTP.
 Supports multiple independent queries, each with its own filter criteria
-and tracking. Queries either notify at once or are collected into a weekly
-digest.
+and tracking. Queries either notify at once or are collected into a daily
+or weekly summary.
 
 Run once (e.g. from cron or GitHub Actions):
 
@@ -79,6 +79,14 @@ KNOWN_TYPES = {
 }
 
 FILTER_PAIRS = ("municipalities", "districts", "types")
+# instant: email at once; daily/digest: collect for the daily/weekly summary.
+NOTIFY_MODES = ("instant", "daily", "digest")
+SUMMARIES = {
+    "daily": {"title": "Daglig sammanfattning", "log": "daily summary",
+              "state": "daily_last_sent"},
+    "digest": {"title": "Veckosammanfattning", "log": "weekly digest",
+               "state": "last_sent"},
+}
 EMAIL_RE = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
 RANGE_FIELDS = ("size", "rooms", "rent", "floor")
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday",
@@ -172,6 +180,8 @@ def load_config(raw=None):
         "weekday": WEEKDAYS.index(weekday),
         "hour": int(digest.get("hour", 17)),
     }
+    daily = config.get("daily") or {}
+    config["daily"] = {"hour": int(daily.get("hour", 18))}
 
     email_to = config.get("email_to")
     if email_to is not None:
@@ -235,8 +245,10 @@ def load_config(raw=None):
             }
 
         notify = query.setdefault("notify", "instant")
-        if notify not in ("instant", "digest"):
-            fail(f"{label}: notify must be 'instant' or 'digest'")
+        if notify == "weekly":
+            query["notify"] = notify = "digest"
+        if notify not in NOTIFY_MODES:
+            fail(f"{label}: notify must be 'instant', 'daily' or 'digest' (weekly)")
 
         history = query.get("queue_history")
         if history not in (None, "q1", "q3"):
@@ -908,13 +920,14 @@ def process_query(query, apartments, config, instant_keys):
             f"First run: recorded {len(new_items)} existing match(es) "
             f"without notifying (set notify_existing_on_first_run to change)"
         )
-    elif query["notify"] == "digest":
+    elif query["notify"] in ("daily", "digest"):
         new_items = [a for a in new_items if listing_key(a) not in instant_keys]
         pending = read_json(f"pending_{query_id}.json", {})
         for apt in new_items:
             pending.setdefault(listing_key(apt), today)
         write_json(f"pending_{query_id}.json", pending)
-        summary = f"{len(new_items)} new for the digest ({len(pending)} waiting)"
+        which = SUMMARIES[query["notify"]]["log"]
+        summary = f"{len(new_items)} new for the {which} ({len(pending)} waiting)"
     elif new_items:
         print(f"  Sending {len(new_items)} new apartment(s)")
         # Send before saving: if sending fails, the listings are retried
@@ -932,22 +945,27 @@ def process_query(query, apartments, config, instant_keys):
     save_seen(query_id, seen)
 
 
-def digest_due(config, now):
-    """Check whether the weekly digest should be sent now."""
-    digest = config["digest"]
-    if now.weekday() != digest["weekday"] or now.hour < digest["hour"]:
-        return False
+def digest_due(config, now, kind="digest"):
+    """Check whether the daily or weekly summary should be sent now."""
+    if kind == "daily":
+        if now.hour < config["daily"]["hour"]:
+            return False
+    else:
+        digest = config["digest"]
+        if now.weekday() != digest["weekday"] or now.hour < digest["hour"]:
+            return False
     state = read_json("digest_state.json", {})
-    return state.get("last_sent") != now.date().isoformat()
+    return state.get(SUMMARIES[kind]["state"]) != now.date().isoformat()
 
 
-def send_digest(config, apartments, now):
-    """Send the weekly digest of all digest queries, if anything waits.
+def send_digest(config, apartments, now, kind="digest"):
+    """Send the daily or weekly summary of its queries, if anything waits.
 
     Listings that are no longer advertised, or whose last day has passed,
     are dropped; the rest are shown with today's data from the feed.
     """
-    queries = [q for q in config["queries"] if q["notify"] == "digest"]
+    info = SUMMARIES[kind]
+    queries = [q for q in config["queries"] if q["notify"] == kind]
     by_key = {listing_key(a): a for a in apartments}
     today = now.date().isoformat()
     sections, total = [], 0
@@ -969,15 +987,17 @@ def send_digest(config, apartments, now):
             sections.append(header + "\n\n" + "\n\n".join(blocks))
 
     if sections:
-        print(f"Sending weekly digest ({total} listing(s))")
-        send_mail(f"Veckosammanfattning: {total} lägenheter", "\n\n\n".join(sections),
+        print(f"Sending {info['log']} ({total} listing(s))")
+        send_mail(f"{info['title']}: {total} lägenheter", "\n\n\n".join(sections),
                   recipients(config))
     else:
-        print("Weekly digest: nothing to send")
+        print(f"{info['log'].capitalize()}: nothing to send")
 
     for query in queries:
         write_json(f"pending_{query['id']}.json", {})
-    write_json("digest_state.json", {"last_sent": today})
+    state = read_json("digest_state.json", {})
+    state[info["state"]] = today
+    write_json("digest_state.json", state)
 
 
 def run_once():
@@ -1028,13 +1048,14 @@ def _run_once():
             traceback.print_exc()
 
     now = datetime.now()
-    if any(q["notify"] == "digest" for q in config["queries"]) and digest_due(config, now):
-        try:
-            send_digest(config, apartments, now)
-        except Exception:
-            ok = False
-            print("  Weekly digest failed:", file=sys.stderr)
-            traceback.print_exc()
+    for kind in SUMMARIES:
+        if any(q["notify"] == kind for q in config["queries"]) and digest_due(config, now, kind):
+            try:
+                send_digest(config, apartments, now, kind)
+            except Exception:
+                ok = False
+                print(f"  {SUMMARIES[kind]['log'].capitalize()} failed:", file=sys.stderr)
+                traceback.print_exc()
 
     save_travel_cache(config)
     print("Done")

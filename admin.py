@@ -220,6 +220,10 @@ def login_page(error=""):
     return page("Logga in", body)
 
 
+NOTIFY_SV = {"instant": "direkt", "daily": "daglig sammanfattning",
+             "digest": "veckosammanfattning"}
+
+
 def status_page(session, note="", ok=True):
     """Return the status page."""
     st = core.STATUS
@@ -242,13 +246,18 @@ def status_page(session, note="", ok=True):
         config = core.load_config()
         queries = "".join(
             f"<tr><td>{esc(q['id'])}</td><td>{esc(q['name'])}</td>"
-            f"<td>{'direkt' if q['notify'] == 'instant' else 'veckosammanfattning'}</td></tr>"
+            f"<td>{NOTIFY_SV[q['notify']]}</td></tr>"
             for q in config["queries"]
         )
         digest = config["digest"]
-        digest_text = (f"{core.WEEKDAYS[digest['weekday']]} från kl. {digest['hour']}"
-                       if any(q["notify"] == "digest" for q in config["queries"])
-                       else "inga sökningar använder den")
+        used = {q["notify"] for q in config["queries"]}
+        parts = []
+        if "daily" in used:
+            parts.append(f"daglig varje dag från kl. {config['daily']['hour']}")
+        if "digest" in used:
+            parts.append(f"veckovis på {admin_form.WEEKDAYS_SV[digest['weekday']]} "
+                         f"från kl. {digest['hour']}")
+        digest_text = ", ".join(parts) or "inga sökningar använder dem"
         queue = (f"{config['queue_start']} ({core._num(round(core.queue_years(config), 1))} år)"
                  if config["queue_start"] else "inte angivet")
         cfg_error = ""
@@ -274,7 +283,7 @@ def status_page(session, note="", ok=True):
 <tr><th>Senaste körning</th><td>{fmt_time(st['started'])} – {state}</td></tr>
 <tr><th>Annonser i flödet</th><td>{esc(st['listings'] if st['listings'] is not None else '–')}</td></tr>
 <tr><th>Nästa körning</th><td>{fmt_time(st['next_run'])}</td></tr>
-<tr><th>Veckosammanfattning</th><td>{esc(digest_text)}; {pending} annons(er) väntar</td></tr>
+<tr><th>Sammanfattningar</th><td>{esc(digest_text)}; {pending} annons(er) väntar</td></tr>
 <tr><th>Din kötid</th><td>{esc(queue)}</td></tr>
 <tr><th>E-post</th><td>{smtp}</td></tr>
 </table>
@@ -367,7 +376,8 @@ def config_page(session, raw=None, note="", ok=True, preview_html="", place_data
     if raw is None:
         raw = read_raw()
     form = admin_form.render(raw, place_data or places(), os.environ.get("BF_QUEUE_START"),
-                             os.environ.get("EMAIL_TO"))
+                             os.environ.get("EMAIL_TO"),
+                             float(os.environ.get("BF_NOTIFY_INTERVAL_MINUTES") or 0))
     buttons = f"""<div class="card" style="position:sticky;bottom:0;z-index:1">
 <button name="action" value="preview" class="alt" formaction="/config#preview">Förhandsgranska</button>
 <button name="action" value="add" class="alt">+ Lägg till sökning</button>

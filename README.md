@@ -381,7 +381,10 @@ queue right now.
 
 **`notify`**
 - `"instant"` (default): email as soon as new listings are found.
-- `"digest"`: collect new listings and send them in one weekly email.
+- `"daily"`: collect new listings and send them in one email a day, at
+  the first check after `daily.hour` (default `{"hour": 18}`).
+- `"digest"` (or `"weekly"`): collect new listings and send them in one
+  weekly email, on `digest.weekday` after `digest.hour`.
   Listings that an instant query already notified about in the same run
   are left out, and listings that are no longer advertised or past their
   last day are dropped when the digest is sent.
