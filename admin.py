@@ -334,8 +334,14 @@ class Handler(BaseHTTPRequestHandler):
             print(f"admin: {self.client_ip()} {fmt % args}")
 
     def client_ip(self):
-        """Return the client address, trusting the reverse proxy's header."""
-        return (self.headers.get("X-Real-IP")
+        """Return the client address, trusting the reverse proxy's headers.
+
+        Behind a Cloudflare tunnel every request comes from the tunnel, so
+        Cloudflare's CF-Connecting-IP is used first. Only expose the port
+        through the proxy, or these headers can be forged.
+        """
+        return (self.headers.get("CF-Connecting-IP")
+                or self.headers.get("X-Real-IP")
                 or (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
                 or self.client_address[0])
 
