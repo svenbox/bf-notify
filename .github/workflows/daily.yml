@@ -30,15 +30,18 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           EMAIL_FROM:    ${{ secrets.EMAIL_FROM }}
           EMAIL_TO:      ${{ secrets.EMAIL_TO }}
+          BF_QUEUE_START: ${{ secrets.BF_QUEUE_START }}
         run: python run.py
-      - name: Commit updated seen files
+      - name: Commit updated state files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seen_*.json
+          for f in seen_*.json pending_*.json digest_state.json destination.json; do
+            if [ -e "$f" ]; then git add "$f"; fi
+          done
           if ! git diff --quiet --cached; then
-            git commit -m "chore: update seen files"
+            git commit -m "chore: update state files"
             git push
           else
-            echo "No changes in seen files"
+            echo "No changes in state files"
           fi

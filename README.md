@@ -27,8 +27,14 @@ listing.
 - Filters by municipality, district, apartment type, size, room count, and rent.
 - Include or exclude specific municipalities, districts, and apartment types.
 - Includes grouped new-build listings, which only have rent/size ranges.
-- Tracks seen listings per query in `seen_*.json` files; a re-advertised
+- Tracks seen listings per query in `seen_*.json` files (plus
+  `pending_*.json`, `digest_state.json` and `destination.json`); a re-advertised
   apartment triggers a new notification.
+- Queue-time filter: only listings you have a realistic chance of getting,
+  from the queue-time history of similar apartments and the current top
+  applicants on the listing page.
+- Floor, balcony/elevator and distance filters; map and travel links.
+- Area tiers to rank listings, and a weekly digest for broader queries.
 - Sends separate email per query with matching apartments.
 - Scheduled daily (08:00 UTC) with GitHub Actions, or every N minutes with
   `--interval` / Docker (optional).
@@ -271,6 +277,88 @@ set. Unknown type names are rejected.
 - `Familjelagenhet` - Family apartments
 - `Nyproduktion` - New builds
 - `Balkong`, `Hiss` - Has balcony / elevator
+
+### Queue time
+
+Set your queue start date (the date your queue time counts from) globally:
+
+```json
+"queue_start": "2016-05-01"
+```
+
+or in the `BF_QUEUE_START` environment variable / GitHub secret, which
+wins and keeps the date out of a public repository. Then, per query:
+
+**`queue_history`**
+- Each listing includes the queue-time distribution of similar apartments
+  in the area during the last twelve months: 25 % went to someone with a
+  queue time shorter than Q1 years, 75 % shorter than Q3 years (the listing
+  page states the Q1 figure as "25 procent av dem hade en kötid kortare än
+  X år"; Q3 being the 75 % mark is assumed from the name).
+- `"q1"`: only listings where your queue time is at least Q1 (some chance).
+- `"q3"`: only listings where it is at least Q3 (good chance).
+- `null`: no filter. Listings without statistics always pass.
+
+**`queue_top`**
+- The listing page shows the queue dates of the (up to three) applicants
+  with the longest queue time right now. `3` means: only notify if you
+  would currently be among the top 3. Early in the advertising period
+  there may be no applicants yet, so you will be number 1.
+- Needs one page request per new matching listing, so it is only checked
+  when a listing is new; a listing that fails it is not checked again.
+  Pages that cannot be read pass. Grouped new-build listings do not show
+  queue dates.
+
+When `queue_start` is set, emails also show your queue time against the
+history, and (for up to 40 listings per email) where you would be in the
+queue right now.
+
+### Floor, balcony, elevator and distance
+
+**`floor`**
+- Floor limits, e.g. `{"min": 1, "max": null}` to skip the ground floor.
+
+**`require`**
+- Flags that must all be set, e.g. `["Balkong", "Hiss"]`. Any type name
+  listed below can be used.
+
+**`destination`** (global) and **`max_distance_km`** (per query)
+
+```json
+"destination": {"name": "Jobbet", "address": "Sveavägen 44, Stockholm"}
+```
+
+- Every listing in the email gets a map link and a public-transport
+  directions link to the destination (Google Maps shows the travel time),
+  plus the straight-line distance.
+- `max_distance_km` drops listings farther away than this, as the crow
+  flies.
+- The address is looked up once with OpenStreetMap and cached in
+  `destination.json`. You can give `lat` and `lon` instead.
+
+### Ranking and weekly digest
+
+**`area_tiers`**
+- Lists of district or municipality names, best first, e.g.
+  `[["Södermalm", "Kungsholmen"], ["Solna"]]`. Listings are sorted by tier,
+  then by how much your queue time exceeds Q1, then by rent. Unlisted areas
+  come last; nothing is excluded. Each listing is labelled with its tier.
+
+**`notify`**
+- `"instant"` (default): email as soon as new listings are found.
+- `"digest"`: collect new listings and send them in one weekly email.
+  Listings that an instant query already notified about in the same run
+  are left out, and listings that are no longer advertised or past their
+  last day are dropped when the digest is sent.
+
+**`digest`** (global)
+- When to send the weekly digest, default
+  `{"weekday": "sunday", "hour": 17}` (local time of the machine). It is
+  sent on the first run at or after that hour; with GitHub Actions' daily
+  08:00 UTC run, pick an hour before that.
+
+A typical setup is one strict instant query (areas you want, a chance in
+the queue) and one broad digest query.
 
 ### Important Notes
 

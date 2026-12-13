@@ -3,7 +3,8 @@
 Fetches listings from bostad.stockholm.se, applies user-defined filters,
 tracks seen listings in JSON files, and sends notifications via SMTP.
 Supports multiple independent queries, each with its own filter criteria
-and tracking.
+and tracking. Queries either notify at once or are collected into a weekly
+digest.
 
 Run once (e.g. from cron or GitHub Actions):
 
@@ -19,21 +20,27 @@ GitHub: https://github.com/sonofjon/bf-notify
 """
 
 import argparse
+import html
 import json
+import math
 import os
+import re
 import smtplib
 import sys
 import tempfile
 import time
 import traceback
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
+from urllib.parse import quote_plus
 
 import requests
 
 LISTINGS_URL = "https://bostad.stockholm.se/AllaAnnonser"
 BASE_URL = "https://bostad.stockholm.se"
+GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
+USER_AGENT = "bf-notify (+https://github.com/sonofjon/bf-notify)"
 
 # Paths default to the directory of this script, so the watcher works the
 # same no matter which directory it is started from (cron, systemd, Docker).
@@ -41,8 +48,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("BF_NOTIFY_CONFIG", SCRIPT_DIR / "config.json"))
 STATE_DIR = Path(os.environ.get("BF_NOTIFY_STATE_DIR", SCRIPT_DIR))
 
-# Boolean type flags in the listing data. A listing can have several of
-# these set at once (e.g. both "Vanlig" and "BostadSnabbt"), or none of the
+# Boolean flags in the listing data. A listing can have several of these
+# set at once (e.g. both "Vanlig" and "BostadSnabbt"), or none of the
 # common ones (e.g. only "Hyresradhus").
 KNOWN_TYPES = {
     "Vanlig",
@@ -61,19 +68,46 @@ KNOWN_TYPES = {
     "Nyproduktion",
     "Balkong",
     "Hiss",
+    "BehallerKotid",
+    "KortKotid",
 }
 
 FILTER_PAIRS = ("municipalities", "districts", "types")
-RANGE_FIELDS = ("size", "rooms", "rent")
+RANGE_FIELDS = ("size", "rooms", "rent", "floor")
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday",
+            "saturday", "sunday"]
 
 # Forget listings that have not been seen in the feed for this many days.
 SEEN_RETENTION_DAYS = 180
+
+# Pause between requests for listing pages (queue dates), in seconds.
+DETAIL_PAUSE = 1.0
+# Look up the current top applicants for at most this many listings per
+# email (one page request each).
+LIVE_QUEUE_MAX = 40
+# The listing page shows at most this many queue dates.
+QUEUE_DATES_SHOWN = 3
+
+session = requests.Session()
+session.headers["User-Agent"] = USER_AGENT
 
 
 def fail(message):
     """Print an error and exit."""
     print(f"Error: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def parse_date(value, label):
+    """Parse an ISO date, or exit with an error."""
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        fail(f"{label} must be a date like 2015-06-30, got {value!r}")
 
 
 def load_config():
@@ -93,6 +127,30 @@ def load_config():
     queries = config.get("queries")
     if not isinstance(queries, list) or not queries:
         fail("config must contain a non-empty 'queries' list")
+
+    # Your queue start date. The environment variable wins, so it can be
+    # kept out of a public repository.
+    queue_start = os.environ.get("BF_QUEUE_START") or config.get("queue_start")
+    config["queue_start"] = (
+        parse_date(queue_start, "queue_start") if queue_start else None
+    )
+
+    digest = config.get("digest") or {}
+    weekday = str(digest.get("weekday", "sunday")).lower()
+    if weekday not in WEEKDAYS:
+        fail(f"digest.weekday must be one of {WEEKDAYS}")
+    config["digest"] = {
+        "weekday": WEEKDAYS.index(weekday),
+        "hour": int(digest.get("hour", 17)),
+    }
+
+    destination = config.get("destination")
+    if destination is not None:
+        if not destination.get("address") and (
+            destination.get("lat") is None or destination.get("lon") is None
+        ):
+            fail("destination needs an address or lat and lon")
+        destination.setdefault("name", destination.get("address", "destination"))
 
     ids = []
     for query in queries:
@@ -115,7 +173,7 @@ def load_config():
                 if value is not None and not isinstance(value, list):
                     fail(f"{label}: {name} must be a list or null")
 
-        for name in ("include_types", "exclude_types"):
+        for name in ("include_types", "exclude_types", "require"):
             unknown = set(query.get(name) or []) - KNOWN_TYPES
             if unknown:
                 fail(
@@ -131,6 +189,29 @@ def load_config():
                 "max": limits.get("max"),
             }
 
+        notify = query.setdefault("notify", "instant")
+        if notify not in ("instant", "digest"):
+            fail(f"{label}: notify must be 'instant' or 'digest'")
+
+        history = query.get("queue_history")
+        if history not in (None, "q1", "q3"):
+            fail(f"{label}: queue_history must be 'q1', 'q3' or null")
+        top = query.get("queue_top")
+        if top is not None and (not isinstance(top, int) or top < 1):
+            fail(f"{label}: queue_top must be a positive number or null")
+        if (history or top) and not config["queue_start"]:
+            fail(
+                f"{label} uses a queue filter, so queue_start (or the "
+                f"BF_QUEUE_START environment variable) must be set"
+            )
+
+        if query.get("max_distance_km") is not None and destination is None:
+            fail(f"{label} uses max_distance_km, so destination must be set")
+
+        tiers = query.get("area_tiers") or []
+        if not all(isinstance(t, list) for t in tiers):
+            fail(f"{label}: area_tiers must be a list of lists of names")
+
     duplicates = {id_ for id_ in ids if ids.count(id_) > 1}
     if duplicates:
         fail(f"Duplicate query IDs found: {duplicates}")
@@ -145,26 +226,63 @@ def warn_unknown_places(config, apartments):
     spelled name can also be missing simply because there are no listings
     there right now, so this is a warning, not an error.
     """
-    present = {
-        "municipalities": {_norm(a.get("Kommun")) for a in apartments},
-        "districts": {_norm(a.get("Stadsdel")) for a in apartments},
+    present = {_norm(a.get("Kommun")) for a in apartments} | {
+        _norm(a.get("Stadsdel")) for a in apartments
     }
     for query in config["queries"]:
-        for kind, names in present.items():
-            for name in (query.get(f"include_{kind}") or []) + (
-                query.get(f"exclude_{kind}") or []
-            ):
-                if _norm(name) not in names:
-                    print(
-                        f"Warning: query {query['id']}: {name!r} is not in "
-                        f"any current listing (misspelled?)",
-                        file=sys.stderr,
-                    )
+        names = []
+        for kind in ("municipalities", "districts"):
+            names += query.get(f"include_{kind}") or []
+            names += query.get(f"exclude_{kind}") or []
+        for tier in query.get("area_tiers") or []:
+            names += tier
+        for name in dict.fromkeys(names):
+            if _norm(name) not in present:
+                print(
+                    f"Warning: query {query['id']}: {name!r} is not in any "
+                    f"current listing (misspelled?)",
+                    file=sys.stderr,
+                )
 
 
 def _norm(value):
     """Normalize a place name for comparison."""
     return value.strip().casefold() if isinstance(value, str) else value
+
+
+# ---------------------------------------------------------------------------
+# State files
+# ---------------------------------------------------------------------------
+
+def state_path(name):
+    """Return the path of a state file."""
+    return STATE_DIR / name
+
+
+def read_json(name, default):
+    """Read a JSON state file, or return default if it does not exist."""
+    path = state_path(name)
+    try:
+        with path.open(encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except json.JSONDecodeError as e:
+        fail(f"{path} is corrupt ({e}). Delete it to start over.")
+
+
+def write_json(name, data):
+    """Write a JSON state file atomically, so a crash cannot corrupt it."""
+    path = state_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=0, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def listing_key(apt):
@@ -176,11 +294,6 @@ def listing_key(apt):
     return f"{apt['LagenhetId']}:{apt['AnnonsId']}"
 
 
-def seen_path(query_id):
-    """Return the path of the seen file for a query."""
-    return STATE_DIR / f"seen_{query_id}.json"
-
-
 def load_seen(query_id):
     """Load seen listings for a specific query.
 
@@ -189,15 +302,9 @@ def load_seen(query_id):
     values from the old list-based file format; exists tells whether a
     seen file was found.
     """
-    path = seen_path(query_id)
-    try:
-        with path.open(encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
+    data = read_json(f"seen_{query_id}.json", None)
+    if data is None:
         return {}, set(), False
-    except json.JSONDecodeError as e:
-        fail(f"{path} is corrupt ({e}). Delete it to start over.")
-
     if isinstance(data, list):
         # Old format: a list of LagenhetId values.
         return {}, set(data), True
@@ -205,18 +312,13 @@ def load_seen(query_id):
 
 
 def save_seen(query_id, seen):
-    """Save seen listings atomically, so a crash cannot corrupt the file."""
-    path = seen_path(query_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(dict(sorted(seen.items())), f, indent=0)
-        os.replace(tmp, path)
-    except BaseException:
-        os.unlink(tmp)
-        raise
+    """Save seen listings for a specific query."""
+    write_json(f"seen_{query_id}.json", dict(sorted(seen.items())))
 
+
+# ---------------------------------------------------------------------------
+# Listing data
+# ---------------------------------------------------------------------------
 
 def value_range(apt, exact, low, high):
     """Return (low, high) for a numeric field, or (None, None) if unknown.
@@ -227,7 +329,8 @@ def value_range(apt, exact, low, high):
     value = apt.get(exact)
     if value is not None:
         return value, value
-    lo, hi = apt.get(low), apt.get(high)
+    lo = apt.get(low) if low else None
+    hi = apt.get(high) if high else None
     if lo is None and hi is None:
         return None, None
     return (lo if lo is not None else hi), (hi if hi is not None else lo)
@@ -250,18 +353,126 @@ def in_limits(bounds, limits):
 
 
 def apartment_ranges(apt):
-    """Return the size, rooms and rent ranges of a listing."""
+    """Return the size, rooms, rent and floor ranges of a listing."""
     return {
         "size": value_range(apt, "Yta", "LagstaYtan", "HogstaYtan"),
         "rooms": value_range(apt, "AntalRum", "LagstaAntalRum", "HogstaAntalRum"),
         "rent": value_range(apt, "Hyra", "LagstaHyran", "HogstaHyran"),
+        "floor": value_range(apt, "Vaning", None, None),
     }
 
 
-def matches_query(apt, query, skip_incomplete):
-    """Check if apartment matches query criteria.
+def queue_years(config, on=None):
+    """Return your queue time in years, or None if queue_start is unset."""
+    start = config["queue_start"]
+    if start is None:
+        return None
+    return ((on or date.today()) - start).days / 365.25
 
-    Returns True if the apartment matches all filters in the query.
+
+def queue_history(apt):
+    """Return (q1, q3) queue years for similar apartments, or (None, None).
+
+    Q1: a quarter of similar apartments in the area in the last twelve
+    months went to someone with a shorter queue time than this.
+    """
+    stats = apt.get("LiknadeLagenhetStatistik") or {}
+    return stats.get("KotidFordelningQ1"), stats.get("KotidFordelningQ3")
+
+
+def distance_km(apt, destination):
+    """Return the straight-line distance in km to the destination."""
+    lat, lon = apt.get("KoordinatLatitud"), apt.get("KoordinatLongitud")
+    if lat is None or lon is None or destination is None:
+        return None
+    lat1, lon1 = math.radians(lat), math.radians(lon)
+    lat2 = math.radians(destination["lat"])
+    lon2 = math.radians(destination["lon"])
+    a = (math.sin((lat2 - lat1) / 2) ** 2
+         + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2)
+    return 6371 * 2 * math.asin(math.sqrt(a))
+
+
+def resolve_destination(config):
+    """Fill in lat/lon for the destination, geocoding the address once.
+
+    The result is cached in destination.json in the state directory, so
+    OpenStreetMap's geocoder is only asked when the address changes.
+    """
+    destination = config.get("destination")
+    if destination is None or destination.get("lat") is not None:
+        return
+    cache = read_json("destination.json", {})
+    if cache.get("address") != destination["address"]:
+        r = session.get(
+            GEOCODE_URL,
+            params={"q": destination["address"], "format": "json", "limit": 1},
+            timeout=30,
+        )
+        r.raise_for_status()
+        hits = r.json()
+        if not hits:
+            fail(f"Could not find the destination {destination['address']!r}")
+        cache = {
+            "address": destination["address"],
+            "lat": float(hits[0]["lat"]),
+            "lon": float(hits[0]["lon"]),
+        }
+        write_json("destination.json", cache)
+    destination["lat"], destination["lon"] = cache["lat"], cache["lon"]
+
+
+def fetch_queue_dates(apt):
+    """Return the queue start dates of the current top applicants.
+
+    The listing page shows "Längsta anmälda kötider på denna bostad" (up to
+    three dates, longest first) without logging in. Returns a list of
+    dates, or None if the page could not be read.
+    """
+    try:
+        r = session.get(f"{BASE_URL}{apt['Url']}", timeout=30)
+        r.raise_for_status()
+    except requests.RequestException as e:
+        print(f"  Could not read {apt['Url']}: {e}", file=sys.stderr)
+        return None
+    finally:
+        time.sleep(DETAIL_PAUSE)
+    page = html.unescape(r.text)
+    match = re.search(r"Längsta anmälda kötider.*?</ul>", page, re.S)
+    if match is None:
+        # No applicants yet, or the page layout changed.
+        return [] if "Kötider" in page else None
+    return [
+        date.fromisoformat(d)
+        for d in re.findall(r"<li>\s*(\d{4}-\d{2}-\d{2})\s*</li>", match.group(0))
+    ]
+
+
+def queue_position(apt, config):
+    """Return (position, total_shown) if you applied now, or None.
+
+    position 1 means you would have the longest queue time of everyone
+    shown. The page shows at most three applicants, so a position after
+    them is reported as total_shown + 1.
+    """
+    if "_queue_dates" not in apt:
+        apt["_queue_dates"] = fetch_queue_dates(apt)
+    dates = apt["_queue_dates"]
+    if dates is None or config["queue_start"] is None:
+        return None
+    ahead = sum(1 for d in dates if d < config["queue_start"])
+    return ahead + 1, len(dates)
+
+
+# ---------------------------------------------------------------------------
+# Matching
+# ---------------------------------------------------------------------------
+
+def matches_query(apt, query, skip_incomplete, config=None):
+    """Check if apartment matches the query's criteria from the feed.
+
+    The live queue check (queue_top) needs a page request per listing, so
+    it is done separately, only for new listings (see passes_queue_top).
     """
     municipality = _norm(apt.get("Kommun"))
     district = _norm(apt.get("Stadsdel"))
@@ -271,7 +482,7 @@ def matches_query(apt, query, skip_incomplete):
     if skip_incomplete:
         if municipality is None or district is None:
             return False
-        if any(bounds[0] is None for bounds in ranges.values()):
+        if any(ranges[f][0] is None for f in ("size", "rooms", "rent")):
             return False
 
     for kind, value in (("municipalities", municipality),
@@ -293,7 +504,73 @@ def matches_query(apt, query, skip_incomplete):
         if not any(apt.get(flag, False) for flag in include_types):
             return False
 
-    return all(in_limits(ranges[field], query[field]) for field in RANGE_FIELDS)
+    # Every flag in require must be set (e.g. ["Balkong", "Hiss"]).
+    if not all(apt.get(flag, False) for flag in query.get("require") or []):
+        return False
+
+    if not all(in_limits(ranges[f], query[f]) for f in RANGE_FIELDS):
+        return False
+
+    if config is not None:
+        # History: how long a queue time similar apartments went for.
+        history = query.get("queue_history")
+        if history:
+            q1, q3 = queue_history(apt)
+            limit = q1 if history == "q1" else q3
+            if limit is not None and queue_years(config) < limit:
+                return False
+
+        max_km = query.get("max_distance_km")
+        if max_km is not None:
+            km = distance_km(apt, config.get("destination"))
+            if km is not None and km > max_km:
+                return False
+
+    return True
+
+
+def passes_queue_top(apt, query, config):
+    """Check the live queue: would you be among the top N applicants?
+
+    Listings whose page cannot be read pass, so nothing is lost silently.
+    """
+    top = query.get("queue_top")
+    if not top:
+        return True
+    position = queue_position(apt, config)
+    return position is None or position[0] <= top
+
+
+def tier_of(apt, query):
+    """Return the area tier index (0 is best); unlisted areas rank last."""
+    tiers = query.get("area_tiers") or []
+    names = {_norm(apt.get("Stadsdel")), _norm(apt.get("Kommun"))}
+    for i, tier in enumerate(tiers):
+        if names & {_norm(n) for n in tier}:
+            return i
+    return len(tiers)
+
+
+def rank(apartments, query, config):
+    """Sort listings: area tier, then queue margin, then rent."""
+    years = queue_years(config)
+
+    def key(apt):
+        q1, _ = queue_history(apt)
+        margin = -(years - q1) if years is not None and q1 is not None else 0
+        rent = apartment_ranges(apt)["rent"][0]
+        return (tier_of(apt, query), margin, rent if rent is not None else 1e9)
+
+    return sorted(apartments, key=key)
+
+
+# ---------------------------------------------------------------------------
+# Email
+# ---------------------------------------------------------------------------
+
+def _num(value):
+    """Format a number the Swedish way (decimal comma)."""
+    return f"{value:g}".replace(".", ",")
 
 
 def _fmt_range(bounds, unit):
@@ -302,27 +579,78 @@ def _fmt_range(bounds, unit):
     if low is None:
         return f"? {unit}"
     if low == high:
-        return f"{low:g} {unit}"
-    return f"{low:g}-{high:g} {unit}"
+        return f"{_num(low)} {unit}"
+    return f"{_num(low)}-{_num(high)} {unit}"
 
 
-def format_apartment(apt):
-    """Format one listing as a line of the email."""
+def format_apartment(apt, query, config, live=False):
+    """Format one listing as a block of the email.
+
+    With live=True (and queue_start set), the listing page is read to show
+    where you would be in the queue right now.
+    """
     ranges = apartment_ranges(apt)
-    parts = [
-        f"{apt.get('Stadsdel')} ({apt.get('Kommun')})",
-        apt.get("Gatuadress") or "",
+    title = f"{apt.get('Gatuadress') or '?'}, {apt.get('Stadsdel')} ({apt.get('Kommun')})"
+    tiers = query.get("area_tiers") or []
+    if tiers:
+        tier = tier_of(apt, query)
+        title += f"  [nivå {tier + 1}]" if tier < len(tiers) else "  [övrigt område]"
+
+    facts = [
         _fmt_range(ranges["rooms"], "rum"),
         _fmt_range(ranges["size"], "m2"),
         _fmt_range(ranges["rent"], "kr/mån"),
     ]
+    if apt.get("Vaning") is not None:
+        facts.append(f"vån {apt['Vaning']}")
+    facts += [name for flag, name in (("Balkong", "balkong"), ("Hiss", "hiss"))
+              if apt.get(flag)]
+    kinds = [name for flag, name in (
+        ("Nyproduktion", "nyproduktion"), ("Korttid", "korttid"),
+        ("BostadSnabbt", "bostad snabbt"), ("BehallerKotid", "behåller kötid"),
+        ("Ungdom", "ungdom"), ("Student", "student"), ("Senior", "senior"),
+    ) if apt.get(flag)]
+    facts += kinds
     count = apt.get("Antal") or 1
     if count > 1:
-        parts.append(f"{count} lägenheter")
+        facts.append(f"{count} lägenheter")
+
+    lines = [title, "  " + " · ".join(facts)]
+
+    years = queue_years(config)
+    q1, q3 = queue_history(apt)
+    if q1 is not None:
+        line = f"  Kötid liknande senaste året: 25 % < {q1} år, 75 % < {q3} år"
+        if years is not None:
+            line += f" (du: {_num(round(years, 1))} år)"
+        lines.append(line)
+    if years is not None and (live or "_queue_dates" in apt):
+        position = queue_position(apt, config)
+        if position is not None:
+            pos, shown = position
+            dates = ", ".join(d.isoformat() for d in apt["_queue_dates"]) or "inga ännu"
+            if pos <= shown or shown < QUEUE_DATES_SHOWN:
+                where = f"nr {pos}"
+            else:
+                where = f"efter de {shown} som visas"
+            lines.append(f"  Längsta anmälda nu: {dates} -> du vore {where}")
+
+    km = distance_km(apt, config.get("destination"))
+    lat, lon = apt.get("KoordinatLatitud"), apt.get("KoordinatLongitud")
+    if km is not None:
+        dest = config["destination"]
+        target = quote_plus(dest.get("address") or f"{dest['lat']},{dest['lon']}")
+        lines.append(
+            f"  {_num(round(km, 1))} km fågelvägen till {dest['name']}, restid: "
+            f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}"
+            f"&destination={target}&travelmode=transit"
+        )
+    if lat is not None and lon is not None:
+        lines.append(f"  Karta: https://www.google.com/maps/search/?api=1&query={lat},{lon}")
     if apt.get("AnnonseradTill"):
-        parts.append(f"sista dag {apt['AnnonseradTill']}")
-    parts.append(f"{BASE_URL}{apt.get('Url', '')}")
-    return " - ".join(parts)
+        lines.append(f"  Sista dag att anmäla: {apt['AnnonseradTill']}")
+    lines.append(f"  {BASE_URL}{apt.get('Url', '')}")
+    return "\n".join(lines)
 
 
 def smtp_connection():
@@ -348,21 +676,34 @@ def smtp_connection():
     return smtp
 
 
-def send_email(query_name, apartments):
-    """Send email notification for new apartments."""
+def send_mail(subject, body):
+    """Send one plain-text email."""
     msg = EmailMessage()
-    msg["Subject"] = f"New apartments: {query_name} ({len(apartments)})"
+    msg["Subject"] = subject
     msg["From"] = os.environ["EMAIL_FROM"]
     msg["To"] = os.environ["EMAIL_TO"]
-    msg.set_content("\n".join(format_apartment(a) for a in apartments))
-
+    msg.set_content(body)
     with smtp_connection() as smtp:
         smtp.send_message(msg)
 
 
+def send_email(query, apartments, config):
+    """Send an email about new apartments for one query."""
+    live = len(apartments) <= LIVE_QUEUE_MAX
+    body = "\n\n".join(
+        format_apartment(a, query, config, live)
+        for a in rank(apartments, query, config)
+    )
+    send_mail(f"New apartments: {query['name']} ({len(apartments)})", body)
+
+
+# ---------------------------------------------------------------------------
+# Running
+# ---------------------------------------------------------------------------
+
 def fetch_apartments():
     """Fetch all current listings."""
-    r = requests.get(LISTINGS_URL, timeout=30)
+    r = session.get(LISTINGS_URL, timeout=30)
     r.raise_for_status()
     apartments = r.json()
     if not isinstance(apartments, list):
@@ -370,48 +711,119 @@ def fetch_apartments():
     return apartments
 
 
-def process_query(query, apartments, config):
-    """Find new matches for one query, notify, and save state."""
+def process_query(query, apartments, config, instant_keys):
+    """Find new matches for one query, notify or queue them, save state.
+
+    instant_keys collects listings that instant queries matched in this
+    run, so digest queries do not repeat them.
+    """
     query_id = query["id"]
-    print(f"Processing query {query_id}: {query['name']}")
+    print(f"Processing query {query_id}: {query['name']} ({query['notify']})")
     skip_incomplete = config.get("skip_incomplete", True)
     notify_first_run = config.get("notify_existing_on_first_run", False)
+    first_run_silent = False
 
     seen, legacy, exists = load_seen(query_id)
+    if not exists and not notify_first_run:
+        first_run_silent = True
     today = date.today().isoformat()
 
     new_items = []
     for apt in apartments:
-        if not matches_query(apt, query, skip_incomplete):
+        if not matches_query(apt, query, skip_incomplete, config):
             continue
         key = listing_key(apt)
         if key not in seen and apt["LagenhetId"] not in legacy:
             new_items.append(apt)
         seen[key] = today
 
+    # The live queue check needs one page request per listing, so only do
+    # it for new listings. A listing that fails it stays "seen": it is
+    # not re-checked later, which keeps the number of requests small.
+    if new_items and not first_run_silent and query.get("queue_top"):
+        new_items = [a for a in new_items if passes_queue_top(a, query, config)]
+
     # Forget listings that have been gone from the feed for a long time.
     cutoff = (date.today() - timedelta(days=SEEN_RETENTION_DAYS)).isoformat()
     seen = {k: v for k, v in seen.items() if v >= cutoff}
 
-    if not exists and not notify_first_run:
+    if first_run_silent:
         print(
             f"  First run: recorded {len(new_items)} existing match(es) "
             f"without notifying (set notify_existing_on_first_run to change)"
         )
+    elif query["notify"] == "digest":
+        new_items = [a for a in new_items if listing_key(a) not in instant_keys]
+        pending = read_json(f"pending_{query_id}.json", {})
+        for apt in new_items:
+            pending.setdefault(listing_key(apt), today)
+        write_json(f"pending_{query_id}.json", pending)
+        print(f"  {len(new_items)} new for the digest ({len(pending)} waiting)")
     elif new_items:
         print(f"  Found {len(new_items)} new apartment(s)")
         # Send before saving: if sending fails, the listings are retried
         # on the next run instead of being lost.
-        send_email(query["name"], new_items)
+        send_email(query, new_items, config)
     else:
         print("  No new apartments")
 
+    if query["notify"] == "instant" and not first_run_silent:
+        instant_keys.update(listing_key(a) for a in new_items)
+
     save_seen(query_id, seen)
+
+
+def digest_due(config, now):
+    """Check whether the weekly digest should be sent now."""
+    digest = config["digest"]
+    if now.weekday() != digest["weekday"] or now.hour < digest["hour"]:
+        return False
+    state = read_json("digest_state.json", {})
+    return state.get("last_sent") != now.date().isoformat()
+
+
+def send_digest(config, apartments, now):
+    """Send the weekly digest of all digest queries, if anything waits.
+
+    Listings that are no longer advertised, or whose last day has passed,
+    are dropped; the rest are shown with today's data from the feed.
+    """
+    queries = [q for q in config["queries"] if q["notify"] == "digest"]
+    by_key = {listing_key(a): a for a in apartments}
+    today = now.date().isoformat()
+    sections, total = [], 0
+    pending_count = sum(
+        len(read_json(f"pending_{q['id']}.json", {})) for q in queries
+    )
+    live = pending_count <= LIVE_QUEUE_MAX
+    for query in queries:
+        pending = read_json(f"pending_{query['id']}.json", {})
+        current = [
+            by_key[k] for k in pending
+            if k in by_key and (by_key[k].get("AnnonseradTill") or today) >= today
+        ]
+        if current:
+            total += len(current)
+            blocks = [format_apartment(a, query, config, live)
+                      for a in rank(current, query, config)]
+            header = f"== {query['name']} ({len(current)}) =="
+            sections.append(header + "\n\n" + "\n\n".join(blocks))
+
+    if sections:
+        print(f"Sending weekly digest ({total} listing(s))")
+        send_mail(f"Veckosammanfattning: {total} lägenheter", "\n\n\n".join(sections))
+    else:
+        print("Weekly digest: nothing to send")
+
+    for query in queries:
+        write_json(f"pending_{query['id']}.json", {})
+    write_json("digest_state.json", {"last_sent": today})
 
 
 def run_once():
     """Run all queries once. Returns True if everything succeeded."""
     config = load_config()
+    resolve_destination(config)
 
     print("Fetching apartment data...")
     apartments = fetch_apartments()
@@ -419,13 +831,25 @@ def run_once():
     warn_unknown_places(config, apartments)
 
     ok = True
-    for query in config["queries"]:
+    instant_keys = set()
+    # Instant queries first, so digest queries can skip what they sent.
+    ordered = sorted(config["queries"], key=lambda q: q["notify"] != "instant")
+    for query in ordered:
         try:
-            process_query(query, apartments, config)
+            process_query(query, apartments, config, instant_keys)
         except Exception:
             # One failing query (e.g. an SMTP error) must not stop the rest.
             ok = False
             print(f"  Query {query['id']} failed:", file=sys.stderr)
+            traceback.print_exc()
+
+    now = datetime.now()
+    if any(q["notify"] == "digest" for q in config["queries"]) and digest_due(config, now):
+        try:
+            send_digest(config, apartments, now)
+        except Exception:
+            ok = False
+            print("  Weekly digest failed:", file=sys.stderr)
             traceback.print_exc()
 
     print("Done")
