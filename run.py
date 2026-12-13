@@ -28,6 +28,7 @@ import re
 import smtplib
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from datetime import date, datetime, timedelta
@@ -97,10 +98,27 @@ session = requests.Session()
 session.headers["User-Agent"] = USER_AGENT
 
 
+class ConfigError(Exception):
+    """Invalid configuration or state; the message says what to fix."""
+
+
 def fail(message):
-    """Print an error and exit."""
-    print(f"Error: {message}", file=sys.stderr)
-    sys.exit(1)
+    """Stop with an error message (shown by main or the admin page)."""
+    raise ConfigError(message)
+
+
+# Shared with the admin page (admin.py) when running in a loop.
+RUN_LOCK = threading.Lock()
+WAKE = threading.Event()
+STATUS = {
+    "started": None,      # when the last run started
+    "finished": None,     # when it finished
+    "ok": None,           # True, False, or None if it never finished
+    "error": None,        # last error message, if any
+    "listings": None,     # number of listings in the feed
+    "queries": {},        # query id -> one-line summary
+    "next_run": None,     # when the loop runs next
+}
 
 
 # ---------------------------------------------------------------------------
@@ -115,19 +133,24 @@ def parse_date(value, label):
         fail(f"{label} must be a date like 2015-06-30, got {value!r}")
 
 
-def load_config():
+def load_config(raw=None):
     """Load and validate configuration.
 
-    Returns the parsed configuration dictionary. Exits with an error
-    message if the configuration is invalid.
+    Reads config.json, or validates raw (a JSON string) instead. Returns
+    the parsed configuration dictionary. Raises ConfigError with a message
+    if the configuration is invalid.
     """
     try:
-        with CONFIG_PATH.open(encoding="utf-8") as f:
-            config = json.load(f)
+        if raw is None:
+            with CONFIG_PATH.open(encoding="utf-8") as f:
+                raw = f.read()
+        config = json.loads(raw)
     except FileNotFoundError:
         fail(f"{CONFIG_PATH} not found")
     except json.JSONDecodeError as e:
-        fail(f"Invalid JSON in {CONFIG_PATH}: {e}")
+        fail(f"Invalid JSON: {e}")
+    if not isinstance(config, dict):
+        fail("The configuration must be a JSON object")
 
     queries = config.get("queries")
     if not isinstance(queries, list) or not queries:
@@ -852,8 +875,8 @@ def process_query(query, apartments, config, instant_keys):
     seen = {k: v for k, v in seen.items() if v >= cutoff}
 
     if first_run_silent:
-        print(
-            f"  First run: recorded {len(new_items)} existing match(es) "
+        summary = (
+            f"First run: recorded {len(new_items)} existing match(es) "
             f"without notifying (set notify_existing_on_first_run to change)"
         )
     elif query["notify"] == "digest":
@@ -862,14 +885,17 @@ def process_query(query, apartments, config, instant_keys):
         for apt in new_items:
             pending.setdefault(listing_key(apt), today)
         write_json(f"pending_{query_id}.json", pending)
-        print(f"  {len(new_items)} new for the digest ({len(pending)} waiting)")
+        summary = f"{len(new_items)} new for the digest ({len(pending)} waiting)"
     elif new_items:
-        print(f"  Found {len(new_items)} new apartment(s)")
+        print(f"  Sending {len(new_items)} new apartment(s)")
         # Send before saving: if sending fails, the listings are retried
         # on the next run instead of being lost.
         send_email(query, new_items, config)
+        summary = f"Emailed {len(new_items)} new apartment(s)"
     else:
-        print("  No new apartments")
+        summary = "No new apartments"
+    print(f"  {summary}")
+    STATUS["queries"][query_id] = summary
 
     if query["notify"] == "instant" and not first_run_silent:
         instant_keys.update(listing_key(a) for a in new_items)
@@ -925,12 +951,36 @@ def send_digest(config, apartments, now):
 
 
 def run_once():
-    """Run all queries once. Returns True if everything succeeded."""
+    """Run all queries once. Returns True if everything succeeded.
+
+    Runs one at a time (the loop and the admin page's "run now" share a
+    lock) and records the outcome in STATUS.
+    """
+    with RUN_LOCK:
+        STATUS.update(started=datetime.now(), finished=None, ok=None,
+                      error=None, queries={})
+        try:
+            ok = _run_once()
+        except ConfigError as e:
+            STATUS.update(ok=False, error=str(e))
+            raise
+        except Exception as e:
+            STATUS.update(ok=False, error=f"{type(e).__name__}: {e}")
+            raise
+        STATUS.update(ok=ok, finished=datetime.now())
+        if not ok:
+            STATUS["error"] = "One or more queries failed; see the log."
+        return ok
+
+
+def _run_once():
+    """Run all queries once (see run_once)."""
     config = load_config()
     resolve_destination(config)
 
-    print("Fetching apartment data...")
+    print(f"{datetime.now():%Y-%m-%d %H:%M} Fetching apartment data...")
     apartments = fetch_apartments()
+    STATUS["listings"] = len(apartments)
     print(f"  {len(apartments)} listing(s)")
     warn_unknown_places(config, apartments)
 
@@ -973,15 +1023,30 @@ def main():
     args = parser.parse_args()
 
     if args.interval <= 0:
-        sys.exit(0 if run_once() else 1)
+        try:
+            sys.exit(0 if run_once() else 1)
+        except ConfigError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+
+    if os.environ.get("ADMIN_PASSWORD"):
+        import admin  # pylint: disable=import-outside-toplevel
+        # Pass this module: when started as a script it is __main__, and
+        # "import run" in admin.py would load a second copy.
+        admin.start(sys.modules[__name__])
 
     while True:
         try:
             run_once()
+        except ConfigError as e:
+            print(f"Error: {e}", file=sys.stderr)
         except Exception:
             traceback.print_exc()
         sys.stdout.flush()
-        time.sleep(args.interval * 60)
+        STATUS["next_run"] = datetime.now() + timedelta(minutes=args.interval)
+        # The admin page can wake the loop to run at once.
+        WAKE.wait(args.interval * 60)
+        WAKE.clear()
 
 
 if __name__ == "__main__":

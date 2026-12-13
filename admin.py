@@ -1,0 +1,566 @@
+"""Small password-protected admin page for bf-notify.
+
+Started by run.py in loop mode when ADMIN_PASSWORD is set. Shows the
+status and log, edits config.json (with a check and a preview of what
+each query matches right now), and can run the watcher or send a test
+email. Standard library only.
+
+Environment:
+    ADMIN_PASSWORD   required, at least 12 characters
+    ADMIN_PORT       default 8080
+"""
+
+import collections
+import hashlib
+import hmac
+import html
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+import traceback
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+SESSION_HOURS = 12
+MAX_BODY = 256 * 1024
+LOGIN_WINDOW = 300          # seconds
+LOGIN_MAX_FAILS_IP = 5      # failed logins per IP per window
+LOGIN_MAX_FAILS_ALL = 30    # failed logins in total per window
+FEED_CACHE_SECONDS = 600
+PREVIEW_LIMIT = 30
+
+core = None                 # the run module, set by start()
+LOG = collections.deque(maxlen=600)
+SESSIONS = {}               # token -> expiry (epoch seconds)
+FAILS = collections.deque() # (time, ip) of failed logins
+_feed = {"time": 0, "data": None}
+_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Log capture
+# ---------------------------------------------------------------------------
+
+class _Tee:
+    """Copy everything written to stdout/stderr into LOG."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = ""
+
+    def write(self, text):
+        self.stream.write(text)
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            LOG.append(line)
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def esc(value):
+    """HTML-escape a value."""
+    return html.escape(str(value), quote=True)
+
+
+def fmt_time(value):
+    """Format a datetime for display."""
+    return value.strftime("%Y-%m-%d %H:%M") if value else "–"
+
+
+def feed():
+    """Return the current listings, cached for a few minutes."""
+    with _lock:
+        if _feed["data"] is None or time.time() - _feed["time"] > FEED_CACHE_SECONDS:
+            _feed["data"] = core.fetch_apartments()
+            _feed["time"] = time.time()
+        return _feed["data"]
+
+
+def read_config_text():
+    """Return config.json as text, or an empty skeleton."""
+    try:
+        return core.CONFIG_PATH.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return '{\n  "queries": []\n}\n'
+
+
+def save_config_text(text):
+    """Write config.json atomically (the directory must be writable)."""
+    path = core.CONFIG_PATH
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def check_password(given):
+    """Compare a password with ADMIN_PASSWORD in constant time."""
+    want = os.environ.get("ADMIN_PASSWORD", "")
+    a = hashlib.sha256(given.encode()).digest()
+    b = hashlib.sha256(want.encode()).digest()
+    return bool(want) and hmac.compare_digest(a, b)
+
+
+def csrf_token(session):
+    """Return the form token bound to a session."""
+    key = os.environ.get("ADMIN_PASSWORD", "").encode()
+    return hmac.new(key, session.encode(), hashlib.sha256).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+
+STYLE = """
+body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f5f5f2;color:#222}
+header{background:#1d3b53;color:#fff;padding:.7em 1.2em;display:flex;gap:1.2em;align-items:center}
+header a{color:#fff;text-decoration:none}header a.on{text-decoration:underline}
+header form{margin-left:auto}
+main{max-width:1100px;margin:1.2em auto;padding:0 1.2em}
+.card{background:#fff;border:1px solid #ddd;border-radius:6px;padding:1em 1.2em;margin-bottom:1em}
+h1{font-size:1.25em;margin:.2em 0 .6em}h2{font-size:1.05em;margin:.2em 0 .5em}
+table{border-collapse:collapse}td,th{padding:.25em .8em .25em 0;text-align:left;vertical-align:top}
+pre{background:#f0f0ec;padding:.8em;overflow:auto;font-size:13px;white-space:pre-wrap}
+textarea{width:100%;height:32em;font:13px/1.4 ui-monospace,monospace;box-sizing:border-box}
+button{font:inherit;padding:.35em .9em;border-radius:4px;border:1px solid #1d3b53;background:#1d3b53;color:#fff;cursor:pointer}
+button.alt{background:#fff;color:#1d3b53}
+.ok{color:#1a7f37}.bad{color:#b42318}.muted{color:#777}
+.msg{padding:.6em .9em;border-radius:4px;margin-bottom:1em}
+.msg.ok{background:#e7f6ea}.msg.bad{background:#fdecea}
+.cols{columns:3 16em;font-size:13px}
+input[type=password]{font:inherit;padding:.35em;width:16em}
+"""
+
+
+def page(title, body, session=None, active=""):
+    """Wrap page content in the layout."""
+    nav = ""
+    if session:
+        links = [("/", "Status"), ("/config", "Inställningar"), ("/log", "Logg")]
+        nav = "".join(
+            f'<a href="{u}" class="{"on" if u == active else ""}">{t}</a>'
+            for u, t in links
+        )
+        nav += (f'<form method="post" action="/logout">{hidden(session)}'
+                f'<button class="alt">Logga ut</button></form>')
+    return f"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>{esc(title)} – bf-notify</title><style>{STYLE}</style></head>
+<body><header><strong>bf-notify</strong>{nav}</header><main>{body}</main></body></html>"""
+
+
+def hidden(session):
+    """Return the hidden CSRF field for forms."""
+    return f'<input type="hidden" name="csrf" value="{csrf_token(session)}">'
+
+
+def message(text, ok=True):
+    """Return a status message box."""
+    if not text:
+        return ""
+    return f'<div class="msg {"ok" if ok else "bad"}">{esc(text)}</div>'
+
+
+def login_page(error=""):
+    """Return the login page."""
+    body = f"""<div class="card" style="max-width:22em;margin:3em auto">
+<h1>Logga in</h1>{message(error, False)}
+<form method="post" action="/login">
+<p><input type="password" name="password" autofocus autocomplete="current-password"></p>
+<p><button>Logga in</button></p></form></div>"""
+    return page("Logga in", body)
+
+
+def status_page(session, note="", ok=True):
+    """Return the status page."""
+    st = core.STATUS
+    running = core.RUN_LOCK.locked()
+    if running:
+        state = '<span class="muted">Kör just nu …</span>'
+    elif st["ok"] is None:
+        state = '<span class="muted">Ingen körning ännu</span>'
+    elif st["ok"]:
+        state = '<span class="ok">OK</span>'
+    else:
+        state = f'<span class="bad">Fel: {esc(st["error"] or "")}</span>'
+
+    rows = "".join(
+        f"<tr><td>{esc(q)}</td><td>{esc(s)}</td></tr>"
+        for q, s in st["queries"].items()
+    ) or '<tr><td class="muted">–</td></tr>'
+
+    try:
+        config = core.load_config()
+        queries = "".join(
+            f"<tr><td>{esc(q['id'])}</td><td>{esc(q['name'])}</td>"
+            f"<td>{'direkt' if q['notify'] == 'instant' else 'veckosammanfattning'}</td></tr>"
+            for q in config["queries"]
+        )
+        digest = config["digest"]
+        digest_text = (f"{core.WEEKDAYS[digest['weekday']]} från kl. {digest['hour']}"
+                       if any(q["notify"] == "digest" for q in config["queries"])
+                       else "inga sökningar använder den")
+        queue = (f"{config['queue_start']} ({core._num(round(core.queue_years(config), 1))} år)"
+                 if config["queue_start"] else "inte angivet")
+        cfg_error = ""
+    except core.ConfigError as e:
+        queries, digest_text, queue = "", "–", "–"
+        cfg_error = message(f"Inställningarna har ett fel: {e}", False)
+
+    smtp = "inställt" if os.environ.get("SMTP_SERVER") and os.environ.get("EMAIL_TO") else "saknas"
+    pending = 0
+    for path in core.STATE_DIR.glob("pending_*.json"):
+        try:
+            pending += len(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass
+
+    body = f"""{message(note, ok)}{cfg_error}
+<div class="card"><h1>Status</h1><table>
+<tr><th>Senaste körning</th><td>{fmt_time(st['started'])} – {state}</td></tr>
+<tr><th>Annonser i flödet</th><td>{esc(st['listings'] if st['listings'] is not None else '–')}</td></tr>
+<tr><th>Nästa körning</th><td>{fmt_time(st['next_run'])}</td></tr>
+<tr><th>Veckosammanfattning</th><td>{esc(digest_text)}; {pending} annons(er) väntar</td></tr>
+<tr><th>Din kötid</th><td>{esc(queue)}</td></tr>
+<tr><th>E-post</th><td>{smtp}</td></tr>
+</table>
+<p><form method="post" action="/run" style="display:inline">{hidden(session)}
+<button>Kör nu</button></form>
+<form method="post" action="/testmail" style="display:inline">{hidden(session)}
+<button class="alt">Skicka testmejl</button></form></p></div>
+<div class="card"><h2>Senaste körningen per sökning</h2><table>{rows}</table></div>
+<div class="card"><h2>Sökningar</h2><table>{queries}</table></div>"""
+    return page("Status", body, session, "/")
+
+
+def places_help():
+    """Return a list of municipalities and districts in the feed."""
+    try:
+        apartments = feed()
+    except Exception as e:  # the help is optional
+        return f'<p class="muted">Kunde inte hämta annonserna: {esc(e)}</p>'
+    by_muni = collections.defaultdict(collections.Counter)
+    for apt in apartments:
+        by_muni[apt.get("Kommun") or "?"][apt.get("Stadsdel") or "?"] += 1
+    parts = []
+    for muni in sorted(by_muni, key=lambda m: -sum(by_muni[m].values())):
+        districts = ", ".join(
+            f"{esc(d)} ({n})" for d, n in sorted(by_muni[muni].items())
+        )
+        parts.append(f"<p><strong>{esc(muni)}</strong> ({sum(by_muni[muni].values())}): {districts}</p>")
+    return f'<div class="cols">{"".join(parts)}</div>'
+
+
+def preview(config):
+    """Return HTML showing what each query matches in the feed right now."""
+    apartments = feed()
+    skip = config.get("skip_incomplete", True)
+    out = []
+    for query in config["queries"]:
+        hits = [a for a in apartments if core.matches_query(a, query, skip, config)]
+        ranked = core.rank(hits, query, config)
+        blocks = "\n\n".join(
+            core.format_apartment(a, query, config) for a in ranked[:PREVIEW_LIMIT]
+        )
+        more = (f'<p class="muted">… och {len(hits) - PREVIEW_LIMIT} till.</p>'
+                if len(hits) > PREVIEW_LIMIT else "")
+        extra = []
+        if query.get("queue_top"):
+            extra.append(f"kötoppen (topp {query['queue_top']})")
+        if query.get("max_travel_minutes"):
+            extra.append(f"restid (max {query['max_travel_minutes']} min)")
+        note = (f'<p class="muted">Kontrolleras först när annonsen är ny, ingår inte här: '
+                f'{esc(", ".join(extra))}.</p>' if extra else "")
+        out.append(
+            f'<div class="card"><h2>{esc(query["name"])}: {len(hits)} annons(er) '
+            f'matchar nu</h2>{note}<pre>{esc(blocks) or "–"}</pre>{more}</div>'
+        )
+    return "".join(out)
+
+
+def config_page(session, text=None, note="", ok=True, preview_html=""):
+    """Return the configuration editor."""
+    if text is None:
+        text = read_config_text()
+    types = ", ".join(sorted(core.KNOWN_TYPES))
+    body = f"""{message(note, ok)}
+<div class="card"><h1>Inställningar (config.json)</h1>
+<form method="post" action="/config">{hidden(session)}
+<textarea name="config" spellcheck="false">{esc(text)}</textarea>
+<p><button name="action" value="preview" class="alt">Kontrollera och förhandsgranska</button>
+<button name="action" value="save">Spara</button>
+<button name="action" value="save_run">Spara och kör nu</button></p></form>
+<p class="muted">Ändringar gäller från nästa körning. Fälten beskrivs i
+<a href="https://github.com/svenbox/bf-notify/blob/features/README.md#custom-filters">README</a>.
+Typer och krav: {esc(types)}.</p></div>
+{preview_html}
+<div class="card"><h2>Kommuner och stadsdelar i flödet just nu</h2>{places_help()}</div>"""
+    return page("Inställningar", body, session, "/config")
+
+
+def log_page(session):
+    """Return the log page."""
+    text = "\n".join(LOG) or "Ingen logg ännu."
+    body = f'<div class="card"><h1>Logg (senaste {LOG.maxlen} raderna)</h1><pre>{esc(text)}</pre></div>'
+    return page("Logg", body, session, "/log")
+
+
+# ---------------------------------------------------------------------------
+# HTTP handling
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    """Serve the admin pages."""
+
+    server_version = "bf-notify-admin"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):  # quieter than the default
+        if not self.path.startswith("/health"):
+            print(f"admin: {self.client_ip()} {fmt % args}")
+
+    def client_ip(self):
+        """Return the client address, trusting the reverse proxy's header."""
+        return (self.headers.get("X-Real-IP")
+                or (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+                or self.client_address[0])
+
+    def session(self):
+        """Return the valid session token from the cookie, or None."""
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "bfadmin" and SESSIONS.get(value, 0) > time.time():
+                return value
+        return None
+
+    def send_html(self, body, status=200, cookie=None):
+        """Send an HTML response with security headers."""
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; style-src 'unsafe-inline'; "
+                         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redirect(self, location, cookie=None):
+        """Redirect after a POST."""
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+
+    def form(self):
+        """Read and parse a url-encoded POST body."""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("Request too large")
+        data = self.rfile.read(length).decode("utf-8", "replace")
+        return {k: v[0] for k, v in parse_qs(data, keep_blank_values=True).items()}
+
+    def same_origin(self):
+        """Reject cross-site POSTs (in addition to the CSRF token)."""
+        origin = self.headers.get("Origin")
+        if not origin or origin == "null":
+            return origin is None
+        return urlparse(origin).netloc == self.headers.get("Host")
+
+    # -- GET ---------------------------------------------------------------
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/health":
+            self.send_response(204)
+            self.end_headers()
+            return
+        session = self.session()
+        if session is None:
+            if path != "/login":
+                self.redirect("/login")
+            else:
+                self.send_html(login_page())
+            return
+        query = parse_qs(urlparse(self.path).query)
+        note = query.get("msg", [""])[0]
+        ok = query.get("ok", ["1"])[0] == "1"
+        if path == "/":
+            self.send_html(status_page(session, note, ok))
+        elif path == "/config":
+            self.send_html(config_page(session, note=note, ok=ok))
+        elif path == "/log":
+            self.send_html(log_page(session))
+        elif path == "/login":
+            self.redirect("/")
+        else:
+            self.send_html(page("Saknas", "<p>Sidan finns inte.</p>", session), 404)
+
+    # -- POST --------------------------------------------------------------
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            form = self.form()
+        except ValueError:
+            self.send_html(page("Fel", "<p>För stor förfrågan.</p>"), 413)
+            return
+        if not self.same_origin():
+            self.send_html(page("Fel", "<p>Fel ursprung.</p>"), 403)
+            return
+
+        if path == "/login":
+            self.login(form)
+            return
+
+        session = self.session()
+        if session is None:
+            self.redirect("/login")
+            return
+        if not hmac.compare_digest(form.get("csrf", ""), csrf_token(session)):
+            self.send_html(page("Fel", "<p>Ogiltigt formulär, ladda om sidan.</p>"), 403)
+            return
+
+        if path == "/logout":
+            SESSIONS.pop(session, None)
+            self.redirect("/login", "bfadmin=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict")
+        elif path == "/run":
+            self.run_now()
+        elif path == "/testmail":
+            self.test_mail()
+        elif path == "/config":
+            self.config(session, form)
+        else:
+            self.send_html(page("Saknas", "<p>Sidan finns inte.</p>", session), 404)
+
+    def login(self, form):
+        """Check the password, with a limit on failed attempts."""
+        now = time.time()
+        ip = self.client_ip()
+        while FAILS and FAILS[0][0] < now - LOGIN_WINDOW:
+            FAILS.popleft()
+        if (sum(1 for _, i in FAILS if i == ip) >= LOGIN_MAX_FAILS_IP
+                or len(FAILS) >= LOGIN_MAX_FAILS_ALL):
+            print(f"admin: login blocked for {ip} (too many attempts)")
+            self.send_html(login_page("För många försök. Vänta några minuter."), 429)
+            return
+        if not check_password(form.get("password", "")):
+            FAILS.append((now, ip))
+            print(f"admin: failed login from {ip}")
+            time.sleep(1)
+            self.send_html(login_page("Fel lösenord."), 401)
+            return
+        for token, expiry in list(SESSIONS.items()):
+            if expiry < now:
+                del SESSIONS[token]
+        token = secrets.token_urlsafe(32)
+        SESSIONS[token] = now + SESSION_HOURS * 3600
+        print(f"admin: login from {ip}")
+        cookie = (f"bfadmin={token}; Path=/; Max-Age={SESSION_HOURS * 3600}; "
+                  f"HttpOnly; Secure; SameSite=Strict")
+        self.redirect("/", cookie)
+
+    def run_now(self):
+        """Wake the loop so it runs at once."""
+        if core.RUN_LOCK.locked():
+            self.redirect("/?ok=0&msg=" + _q("En körning pågår redan."))
+            return
+        core.WAKE.set()
+        self.redirect("/?msg=" + _q("Körningen startar. Ladda om sidan om en stund."))
+
+    def test_mail(self):
+        """Send a test email."""
+        try:
+            core.send_mail(
+                "Testmejl från bf-notify",
+                f"Det här är ett testmejl från bf-notify, skickat "
+                f"{datetime.now():%Y-%m-%d %H:%M}.\n",
+            )
+            self.redirect("/?msg=" + _q(f"Testmejl skickat till {os.environ.get('EMAIL_TO')}."))
+        except Exception as e:
+            traceback.print_exc()
+            self.redirect("/?ok=0&msg=" + _q(f"Testmejlet misslyckades: {e}"))
+
+    def config(self, session, form):
+        """Check, preview or save the configuration."""
+        text = form.get("config", "")
+        action = form.get("action", "preview")
+        try:
+            config = core.load_config(text)
+            core.resolve_destination(config)
+        except core.ConfigError as e:
+            self.send_html(config_page(session, text, f"Fel: {e}", False), 400)
+            return
+        except Exception as e:
+            self.send_html(config_page(session, text, f"Fel: {e}", False), 400)
+            return
+
+        if action == "preview":
+            try:
+                html_ = preview(config)
+            except Exception as e:
+                traceback.print_exc()
+                html_ = message(f"Förhandsgranskningen misslyckades: {e}", False)
+            self.send_html(config_page(
+                session, text, "Inställningarna är giltiga (inte sparade än).", True, html_))
+            return
+
+        try:
+            # Save pretty-printed, so the file stays readable.
+            save_config_text(json.dumps(json.loads(text), indent=2, ensure_ascii=False))
+        except OSError as e:
+            self.send_html(config_page(session, text, f"Kunde inte spara: {e}", False), 500)
+            return
+        print("admin: config.json saved")
+        if action == "save_run" and not core.RUN_LOCK.locked():
+            core.WAKE.set()
+            self.redirect("/?msg=" + _q("Sparat. Körningen startar."))
+        else:
+            self.redirect("/config?msg=" + _q("Sparat. Gäller från nästa körning."))
+
+
+def _q(text):
+    """URL-encode a message for a redirect."""
+    from urllib.parse import quote  # pylint: disable=import-outside-toplevel
+    return quote(text)
+
+
+def start(module):
+    """Start the admin server in a background thread."""
+    global core  # pylint: disable=global-statement
+    core = module
+    password = os.environ.get("ADMIN_PASSWORD", "")
+    if len(password) < 12:
+        print("admin: ADMIN_PASSWORD must be at least 12 characters; "
+              "admin page not started", file=sys.stderr)
+        return
+    sys.stdout = _Tee(sys.stdout)
+    sys.stderr = _Tee(sys.stderr)
+    port = int(os.environ.get("ADMIN_PORT") or 8080)
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"admin: listening on port {port}")

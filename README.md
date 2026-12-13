@@ -143,8 +143,22 @@ docker compose logs -f
 ```
 
 The container checks every 60 minutes (`BF_NOTIFY_INTERVAL_MINUTES`).
-`config.json` is mounted from the host, so edit it and run
-`docker compose restart`. State is kept in `./state`.
+`config.json` is read from `./config` on the host (create it with
+`mkdir -p config && cp config.json config/`); changes apply from the next
+run. State is kept in `./state`.
+
+### Admin page
+
+Set `ADMIN_PASSWORD` (at least 12 characters) in `.env` to start a small
+admin page on port 8080 (`ADMIN_PORT`) in loop mode. It shows the status
+and log, edits `config.json` with a check and a preview of what each query
+matches right now, lists the municipalities and districts in the feed, and
+can run the watcher at once or send a test email.
+
+Logging in sets a session cookie marked `Secure`, so put the page behind a
+reverse proxy with HTTPS (or use it on `localhost`). Failed logins are
+limited to 5 per IP per 5 minutes. Restarting the container logs everyone
+out.
 
 ## Custom Filters
 

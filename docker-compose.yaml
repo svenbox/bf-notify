@@ -7,7 +7,12 @@ services:
     env_file:
       - .env
     volumes:
-      # Edit config.json on the host and restart; no rebuild needed.
-      - ./config.json:/app/config.json:ro
-      # seen_*.json files are kept here between restarts.
+      # config.json lives here; the admin page edits it. Create it with
+      # mkdir -p config && cp config.json config/
+      - ./config:/config
+      # State files (seen_*.json etc.) are kept here between restarts.
       - ./state:/state
+    # To reach the admin page directly, uncomment (or put it behind a
+    # reverse proxy with HTTPS, see README):
+    # ports:
+    #   - "127.0.0.1:8080:8080"

@@ -3,3 +3,4 @@
 .env
 state
 seen_*.json
+config
