@@ -150,10 +150,13 @@ run. State is kept in `./state`.
 ### Admin page
 
 Set `ADMIN_PASSWORD` (at least 12 characters) in `.env` to start a small
-admin page on port 8080 (`ADMIN_PORT`) in loop mode. It shows the status
-and log, edits `config.json` with a check and a preview of what each query
-matches right now, lists the municipalities and districts in the feed, and
-can run the watcher at once or send a test email.
+admin page on port 8080 (`ADMIN_PORT`) in loop mode. It shows the status,
+log and settings. Settings are a form (in Swedish) with checkboxes for
+municipalities, districts (grouped by municipality, from the current feed)
+and types, and fields for every limit; queries can be added and removed,
+and a preview shows what each query matches right now. The raw
+`config.json` can also be edited under "Avancerat". It can run the watcher
+at once or send a test email.
 
 Logging in sets a session cookie marked `Secure`, so put the page behind a
 reverse proxy with HTTPS (or use it on `localhost`). Failed logins are

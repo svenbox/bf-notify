@@ -1,0 +1,406 @@
+"""Form-based settings editor for the admin page (see admin.py).
+
+render() turns a raw config dict (as in config.json) into an HTML form
+with checkboxes and fields; parse() turns the posted form back into a raw
+config dict. Keys the form does not know about are kept.
+"""
+
+import copy
+import html
+
+WEEKDAYS_SV = ["måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag", "söndag"]
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday",
+            "saturday", "sunday"]
+
+# Kinds of contract/listing, shown under "Typ av bostad".
+TYPE_LABELS = [
+    ("Vanlig", "Vanlig hyresrätt"),
+    ("Korttid", "Korttidskontrakt"),
+    ("BostadSnabbt", "Bostad snabbt"),
+    ("Bostadssnabben", "Bostadssnabben"),
+    ("Nyproduktion", "Nyproduktion"),
+    ("Hyresradhus", "Hyresradhus"),
+    ("Familjelagenhet", "Familjelägenhet"),
+    ("Kollektivbostad", "Kollektivbostad"),
+    ("Ungdom", "Ungdomsbostad"),
+    ("KompisUngdom", "Kompisbostad (ungdom)"),
+    ("Student", "Studentbostad"),
+    ("Studentlagenhet", "Studentlägenhet"),
+    ("Studentkorridor", "Studentkorridor"),
+    ("Senior", "Seniorbostad"),
+]
+
+# Flags that can be required, shown under "Måste ha".
+REQUIRE_LABELS = [
+    ("Balkong", "Balkong"),
+    ("Hiss", "Hiss"),
+    ("Nyproduktion", "Nyproduktion"),
+    ("BehallerKotid", "Behåller kötiden"),
+    ("KortKotid", "Kort kötid (enligt Bostadsförmedlingen)"),
+]
+
+RANGES = [
+    ("rooms", "Antal rum", "rum", "any"),
+    ("size", "Yta", "m²", "1"),
+    ("rent", "Hyra", "kr/mån", "1"),
+    ("floor", "Våning", "", "1"),
+]
+
+STYLE = """
+.q{border-left:4px solid #1d3b53}
+fieldset{border:1px solid #e3e3df;border-radius:5px;margin:0 0 .8em;padding:.5em .9em .7em}
+legend{font-weight:600;padding:0 .3em}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(13em,1fr));gap:.1em .8em;margin:.3em 0}
+label.chk{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.modes label{margin-right:1.2em}
+.row{display:flex;flex-wrap:wrap;gap:.5em 1.5em;align-items:center;margin:.3em 0}
+.row label{white-space:nowrap}
+input[type=number]{width:6.5em}input[type=text],input[type=date],input[type=time],select{font:inherit;padding:.2em}
+input.wide{width:min(32em,100%)}
+details{margin:.15em 0}summary{cursor:pointer}
+.hint{color:#777;font-size:13px;margin:.2em 0}
+.n{color:#999;font-size:12px}
+.del{color:#b42318}
+"""
+
+
+def esc(value):
+    """HTML-escape a value."""
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _v(value):
+    """Format a number for an input value."""
+    if value is None:
+        return ""
+    return f"{value:g}" if isinstance(value, float) else str(value)
+
+
+def chk(name, value, checked, label, count=None):
+    """Return a checkbox with a label."""
+    n = f' <span class="n">({count})</span>' if count is not None else ""
+    return (f'<label class="chk" title="{esc(label)}"><input type="checkbox" name="{name}" '
+            f'value="{esc(value)}"{" checked" if checked else ""}> {esc(label)}{n}</label>')
+
+
+def radio(name, value, current, label):
+    """Return a radio button with a label."""
+    return (f'<label><input type="radio" name="{name}" value="{esc(value)}"'
+            f'{" checked" if value == current else ""}> {esc(label)}</label>')
+
+
+def num(name, value, step="1", placeholder=""):
+    """Return a number field."""
+    return (f'<input type="number" name="{name}" value="{esc(_v(value))}" step="{step}" '
+            f'min="0" placeholder="{esc(placeholder)}">')
+
+
+def list_mode(query, kind):
+    """Return (mode, names) for an include/exclude pair."""
+    if query.get(f"include_{kind}") is not None:
+        return "include", list(query[f"include_{kind}"])
+    if query.get(f"exclude_{kind}") is not None:
+        return "exclude", list(query[f"exclude_{kind}"])
+    return "all", []
+
+
+def modes(name, mode, what):
+    """Return the all/only/except radio buttons for a list filter."""
+    return ('<div class="modes">'
+            + radio(name, "all", mode, f"Alla {what}")
+            + radio(name, "include", mode, "Bara de markerade")
+            + radio(name, "exclude", mode, "Alla utom de markerade")
+            + "</div>")
+
+
+def render_query(i, query, places, has_destination):
+    """Return the form section for one query."""
+    p = f"q{i}"
+    out = [f'<div class="card q"><input type="hidden" name="{p}_id" value="{esc(query.get("id"))}">']
+    out.append(f'<h2>Sökning: {esc(query.get("name") or "Ny sökning")}</h2>')
+    notify = query.get("notify", "instant")
+    out.append(f'''<div class="row"><label>Namn <input type="text" class="wide" name="{p}_name"
+value="{esc(query.get("name", ""))}"></label></div>
+<div class="row">Meddela: {radio(f"{p}_notify", "instant", notify, "Direkt med mejl")}
+{radio(f"{p}_notify", "digest", notify, "I veckosammanfattningen")}</div>''')
+
+    # -- Where -------------------------------------------------------------
+    by_muni = places["by_muni"]
+    m_mode, m_names = list_mode(query, "municipalities")
+    munis = list(by_muni) + [m for m in m_names if m not in by_muni]
+    boxes = "".join(
+        chk(f"{p}_municipalities", m, m in m_names, m, places["muni_count"].get(m, 0))
+        for m in munis
+    )
+    out.append(f'<fieldset><legend>Kommuner</legend>{modes(f"{p}_municipalities_mode", m_mode, "kommuner")}'
+               f'<div class="grid">{boxes}</div></fieldset>')
+
+    d_mode, d_names = list_mode(query, "districts")
+    known = {d for ds in by_muni.values() for d in ds}
+    groups = []
+    for muni, districts in by_muni.items():
+        selected = [d for d in districts if d in d_names]
+        boxes = "".join(chk(f"{p}_districts", d, d in d_names, d, n)
+                        for d, n in districts.items())
+        open_ = " open" if selected else ""
+        label = f"{esc(muni)}" + (f" – {len(selected)} markerade" if selected else "")
+        groups.append(f'<details{open_}><summary>{label}</summary><div class="grid">{boxes}</div></details>')
+    extra = [d for d in d_names if d not in known]
+    out.append(f'''<fieldset><legend>Stadsdelar</legend>{modes(f"{p}_districts_mode", d_mode, "stadsdelar")}
+<p class="hint">Stadsdelarna nedan är de som har annonser just nu, grupperade per kommun.</p>
+{"".join(groups)}
+<div class="row"><label>Fler stadsdelar (kommaseparerade)
+<input type="text" class="wide" name="{p}_districts_extra" value="{esc(", ".join(extra))}"></label></div>
+</fieldset>''')
+
+    # -- The apartment -----------------------------------------------------
+    rows = []
+    for field, label, unit, step in RANGES:
+        limits = query.get(field) or {}
+        rows.append(f'<div class="row"><span style="min-width:6em">{label}</span>'
+                    f'<label>från {num(f"{p}_{field}_min", limits.get("min"), step)}</label>'
+                    f'<label>till {num(f"{p}_{field}_max", limits.get("max"), step)} {unit}</label></div>')
+    required = set(query.get("require") or [])
+    req_labels = REQUIRE_LABELS + [(r, r) for r in sorted(required)
+                                   if r not in dict(REQUIRE_LABELS)]
+    req = "".join(chk(f"{p}_require", f, f in required, label) for f, label in req_labels)
+    out.append(f'''<fieldset><legend>Bostaden</legend>{"".join(rows)}
+<p class="hint">Tomt fält = ingen gräns. Våning 0 är bottenvåningen.</p>
+<div class="row"><strong>Måste ha:</strong></div><div class="grid">{req}</div></fieldset>''')
+
+    t_mode, t_names = list_mode(query, "types")
+    type_labels = TYPE_LABELS + [(t, t) for t in t_names if t not in dict(TYPE_LABELS)]
+    boxes = "".join(chk(f"{p}_types", f, f in t_names, label, places["type_count"].get(f, 0))
+                    for f, label in type_labels)
+    out.append(f'''<fieldset><legend>Typ av bostad</legend>{modes(f"{p}_types_mode", t_mode, "typer")}
+<div class="grid">{boxes}</div>
+<p class="hint">En annons kan ha flera typer, till exempel både vanlig hyresrätt och Bostad snabbt.</p></fieldset>''')
+
+    # -- Queue ---------------------------------------------------------------
+    hist = query.get("queue_history") or ""
+    top = query.get("queue_top") or ""
+    hist_opts = "".join(
+        f'<option value="{v}"{" selected" if v == hist else ""}>{esc(t)}</option>'
+        for v, t in (("", "Visa alla"),
+                     ("q1", "Bara där jag har viss chans (minst var fjärde gick till kortare kötid än min)"),
+                     ("q3", "Bara där jag har god chans (minst tre av fyra gick till kortare kötid än min)"))
+    )
+    top_opts = "".join(
+        f'<option value="{v}"{" selected" if str(v) == str(top) else ""}>{esc(t)}</option>'
+        for v, t in (("", "Kolla inte"), (1, "Jag skulle vara nr 1"),
+                     (2, "Jag skulle vara bland de 2 första"),
+                     (3, "Jag skulle vara bland de 3 första"))
+    )
+    out.append(f'''<fieldset><legend>Kötid</legend>
+<div class="row"><label>Enligt förra årets förmedlingar <select name="{p}_queue_history">{hist_opts}</select></label></div>
+<div class="row"><label>Enligt dem som anmält intresse just nu <select name="{p}_queue_top">{top_opts}</select></label></div>
+<p class="hint">Kräver att din kötid är ifylld under Allmänt.</p></fieldset>''')
+
+    # -- Location ------------------------------------------------------------
+    hint = "" if has_destination else '<p class="hint">Fyll i en adress under Allmänt för att använda de här.</p>'
+    out.append(f'''<fieldset><legend>Läge</legend>
+<div class="row"><label>Högst {num(f"{p}_max_distance_km", query.get("max_distance_km"), "any")} km fågelvägen</label>
+<label>Högst {num(f"{p}_max_travel_minutes", query.get("max_travel_minutes"))} minuter kollektivt</label></div>{hint}
+</fieldset>''')
+
+    tiers = [list(t) for t in (query.get("area_tiers") or [])]
+    while len(tiers) < 3:
+        tiers.append([])
+    labels = ["Högst prioritet", "Därefter", "Sedan"] + [f"Nivå {n}" for n in range(4, len(tiers) + 1)]
+    tier_rows = "".join(
+        f'<div class="row"><label>{labels[n]} <input type="text" class="wide" '
+        f'name="{p}_tier{n}" value="{esc(", ".join(t))}"></label></div>'
+        for n, t in enumerate(tiers)
+    )
+    out.append(f'''<fieldset><legend>Prioritering i mejlen</legend>{tier_rows}
+<p class="hint">Stadsdelar eller kommuner, kommaseparerade. Sorterar bara, utesluter inget.</p></fieldset>''')
+
+    out.append(f'<div class="row"><label class="del"><input type="checkbox" name="{p}_delete" value="1"> '
+               f'Ta bort den här sökningen när jag sparar</label></div></div>')
+    return "".join(out)
+
+
+def render(raw, places, env_queue_start=None):
+    """Return the form (without the <form> tag) for a raw config dict."""
+    dest = raw.get("destination") or {}
+    digest = raw.get("digest") or {}
+    weekday = str(digest.get("weekday", "sunday")).lower()
+    day_opts = "".join(
+        f'<option value="{d}"{" selected" if d == weekday else ""}>{s}</option>'
+        for d, s in zip(WEEKDAYS, WEEKDAYS_SV)
+    )
+    env_note = (f'<p class="hint">Kötiden sätts av miljövariabeln BF_QUEUE_START '
+                f'({esc(env_queue_start)}) och går före fältet.</p>' if env_queue_start else "")
+    queries = raw.get("queries") or []
+    out = [f'<style>{STYLE}</style>',
+           f'<input type="hidden" name="qcount" value="{len(queries)}">',
+           f'''<div class="card"><h1>Allmänt</h1>
+<fieldset><legend>Du</legend>
+<div class="row"><label>Kötid från <input type="date" name="queue_start" value="{esc(raw.get("queue_start") or "")}"></label></div>
+<p class="hint">Datumet din kötid räknas från (står på Mina sidor hos Bostadsförmedlingen).</p>{env_note}
+</fieldset>
+<fieldset><legend>Adress att mäta avstånd och restid till</legend>
+<div class="row"><label>Namn <input type="text" name="dest_name" value="{esc(dest.get("name") or "")}" placeholder="Jobbet"></label>
+<label>Adress <input type="text" class="wide" name="dest_address" value="{esc(dest.get("address") or "")}" placeholder="Sveavägen 44, Stockholm"></label>
+<label>Framme kl. <input type="time" name="dest_arrive_by" value="{esc(dest.get("arrive_by") or "08:30")}"></label></div>
+<p class="hint">Lämna adressen tom om du inte vill mäta avstånd.</p></fieldset>
+<fieldset><legend>Veckosammanfattning</legend>
+<div class="row"><label>Skickas <select name="digest_weekday">{day_opts}</select></label>
+<label>från kl. <input type="number" name="digest_hour" min="0" max="23" value="{esc(digest.get("hour", 17))}"></label></div>
+</fieldset>
+<fieldset><legend>Övrigt</legend>
+{chk("skip_incomplete", "1", raw.get("skip_incomplete", True), "Hoppa över annonser som saknar hyra, yta eller rum")}
+{chk("notify_existing_on_first_run", "1", raw.get("notify_existing_on_first_run", False), "Mejla även befintliga annonser när en ny sökning körs första gången")}
+</fieldset></div>''']
+    for i, query in enumerate(queries):
+        out.append(render_query(i, query, places, bool(dest.get("address") or dest.get("lat"))))
+    return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Parsing
+# ---------------------------------------------------------------------------
+
+def _first(form, key, default=""):
+    """Return the first value of a form field."""
+    values = form.get(key)
+    return values[0].strip() if values else default
+
+
+def _number(form, key, label, errors, kind=float):
+    """Parse an optional number field; record an error if it is invalid."""
+    text = _first(form, key).replace(",", ".")
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        errors.append(f"{label}: '{text}' är inte ett tal")
+        return None
+    if value < 0:
+        errors.append(f"{label}: får inte vara negativt")
+        return None
+    return int(value) if kind is int or value.is_integer() else value
+
+
+def _names(text):
+    """Split a comma-separated list of names."""
+    return [n.strip() for n in text.split(",") if n.strip()]
+
+
+def new_query(raw):
+    """Return a new, empty query with a free id."""
+    ids = {str(q.get("id")) for q in raw.get("queries") or []}
+    n = 1
+    while str(n) in ids:
+        n += 1
+    return {"id": n, "name": "Ny sökning", "notify": "instant"}
+
+
+def parse(form, base):
+    """Build a raw config dict from the posted form.
+
+    base is the saved config; keys the form does not handle are kept.
+    Returns (raw, errors).
+    """
+    raw = copy.deepcopy(base)
+    errors = []
+
+    queue_start = _first(form, "queue_start")
+    if queue_start:
+        raw["queue_start"] = queue_start
+    else:
+        raw.pop("queue_start", None)
+
+    address = _first(form, "dest_address")
+    if address:
+        old = base.get("destination") or {}
+        dest = {"name": _first(form, "dest_name") or "Adressen", "address": address,
+                "arrive_by": _first(form, "dest_arrive_by") or "08:30"}
+        if old.get("address") == address and old.get("lat") is not None:
+            dest["lat"], dest["lon"] = old["lat"], old["lon"]
+        raw["destination"] = dest
+    else:
+        raw.pop("destination", None)
+
+    hour = _number(form, "digest_hour", "Veckosammanfattningens klockslag", errors, int)
+    raw["digest"] = {"weekday": _first(form, "digest_weekday") or "sunday",
+                     "hour": 17 if hour is None else hour}
+    raw["skip_incomplete"] = bool(form.get("skip_incomplete"))
+    raw["notify_existing_on_first_run"] = bool(form.get("notify_existing_on_first_run"))
+
+    old_queries = {str(q.get("id")): q for q in base.get("queries") or []}
+    queries = []
+    try:
+        count = int(_first(form, "qcount") or 0)
+    except ValueError:
+        count = 0
+    for i in range(count):
+        p = f"q{i}"
+        qid_text = _first(form, f"{p}_id")
+        if not qid_text or form.get(f"{p}_delete"):
+            continue
+        query = copy.deepcopy(old_queries.get(qid_text, {}))
+        query["id"] = int(qid_text) if qid_text.isdigit() else qid_text
+        name = _first(form, f"{p}_name") or f"Sökning {qid_text}"
+        query["name"] = name
+        query["notify"] = _first(form, f"{p}_notify") or "instant"
+        label = f"Sökningen '{name}'"
+
+        for kind in ("municipalities", "districts", "types"):
+            values = list(dict.fromkeys(form.get(f"{p}_{kind}", [])))
+            if kind == "districts":
+                values += [d for d in _names(_first(form, f"{p}_districts_extra"))
+                           if d not in values]
+            mode = _first(form, f"{p}_{kind}_mode") or "all"
+            query.pop(f"include_{kind}", None)
+            query.pop(f"exclude_{kind}", None)
+            if mode in ("include", "exclude"):
+                if not values:
+                    what = {"municipalities": "kommun", "districts": "stadsdel",
+                            "types": "typ"}[kind]
+                    errors.append(f"{label}: markera minst en {what} eller välj 'Alla'")
+                query[f"{mode}_{kind}"] = values
+
+        for field, flabel, _, _ in RANGES:
+            low = _number(form, f"{p}_{field}_min", f"{label}, {flabel} från", errors)
+            high = _number(form, f"{p}_{field}_max", f"{label}, {flabel} till", errors)
+            if low is not None and high is not None and low > high:
+                errors.append(f"{label}: {flabel} 'från' är större än 'till'")
+            if low is None and high is None:
+                query.pop(field, None)
+            else:
+                query[field] = {"min": low, "max": high}
+
+        require = list(dict.fromkeys(form.get(f"{p}_require", [])))
+        _set(query, "require", require or None)
+        _set(query, "queue_history", _first(form, f"{p}_queue_history") or None)
+        top = _first(form, f"{p}_queue_top")
+        _set(query, "queue_top", int(top) if top.isdigit() else None)
+        _set(query, "max_distance_km",
+             _number(form, f"{p}_max_distance_km", f"{label}, avstånd", errors))
+        _set(query, "max_travel_minutes",
+             _number(form, f"{p}_max_travel_minutes", f"{label}, restid", errors, int))
+
+        tiers = []
+        n = 0
+        while f"{p}_tier{n}" in form:
+            names = _names(_first(form, f"{p}_tier{n}"))
+            if names:
+                tiers.append(names)
+            n += 1
+        _set(query, "area_tiers", tiers or None)
+        queries.append(query)
+
+    raw["queries"] = queries
+    if not queries:
+        errors.append("Det måste finnas minst en sökning")
+    return raw, errors
+
+
+def _set(query, key, value):
+    """Set a key, or remove it when the value is None."""
+    if value is None:
+        query.pop(key, None)
+    else:
+        query[key] = value

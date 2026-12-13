@@ -25,6 +25,8 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import admin_form
+
 SESSION_HOURS = 12
 MAX_BODY = 256 * 1024
 LOGIN_WINDOW = 300          # seconds
@@ -149,7 +151,8 @@ def page(title, body, session=None, active=""):
     """Wrap page content in the layout."""
     nav = ""
     if session:
-        links = [("/", "Status"), ("/config", "Inställningar"), ("/log", "Logg")]
+        links = [("/", "Status"), ("/config", "Inställningar"), ("/log", "Logg"),
+                 ("/config/json", "Avancerat")]
         nav = "".join(
             f'<a href="{u}" class="{"on" if u == active else ""}">{t}</a>'
             for u, t in links
@@ -265,6 +268,35 @@ def places_help():
     return f'<div class="cols">{"".join(parts)}</div>'
 
 
+def places():
+    """Return municipalities, districts and type counts from the feed."""
+    try:
+        apartments = feed()
+    except Exception as e:  # the form still works without the feed
+        print(f"admin: could not fetch listings: {e}")
+        apartments = []
+    muni_count = collections.Counter(a.get("Kommun") or "?" for a in apartments)
+    by_muni = {}
+    for muni, _ in muni_count.most_common():
+        districts = collections.Counter(
+            a.get("Stadsdel") or "?" for a in apartments if (a.get("Kommun") or "?") == muni
+        )
+        by_muni[muni] = dict(sorted(districts.items()))
+    type_count = collections.Counter(
+        flag for a in apartments for flag in core.KNOWN_TYPES if a.get(flag)
+    )
+    return {"by_muni": by_muni, "muni_count": muni_count, "type_count": type_count}
+
+
+def read_raw():
+    """Return the saved config as a dict (empty skeleton if unreadable)."""
+    try:
+        raw = json.loads(read_config_text())
+        return raw if isinstance(raw, dict) else {"queries": []}
+    except ValueError:
+        return {"queries": []}
+
+
 def preview(config):
     """Return HTML showing what each query matches in the feed right now."""
     apartments = feed()
@@ -286,20 +318,38 @@ def preview(config):
         note = (f'<p class="muted">Kontrolleras först när annonsen är ny, ingår inte här: '
                 f'{esc(", ".join(extra))}.</p>' if extra else "")
         out.append(
-            f'<div class="card"><h2>{esc(query["name"])}: {len(hits)} annons(er) '
-            f'matchar nu</h2>{note}<pre>{esc(blocks) or "–"}</pre>{more}</div>'
+            f'<details class="card"><summary><strong>{esc(query["name"])}: {len(hits)} '
+            f'annons(er) matchar nu</strong> <span class="muted">(klicka för att visa)</span>'
+            f'</summary>{note}<pre>{esc(blocks) or "–"}</pre>{more}</details>'
         )
     return "".join(out)
 
 
-def config_page(session, text=None, note="", ok=True, preview_html=""):
-    """Return the configuration editor."""
+def config_page(session, raw=None, note="", ok=True, preview_html=""):
+    """Return the form-based settings editor."""
+    if raw is None:
+        raw = read_raw()
+    form = admin_form.render(raw, places(), os.environ.get("BF_QUEUE_START"))
+    buttons = f"""<div class="card" style="position:sticky;bottom:0;z-index:1">
+<button name="action" value="preview" class="alt">Förhandsgranska</button>
+<button name="action" value="add" class="alt">+ Lägg till sökning</button>
+<button name="action" value="save">Spara</button>
+<button name="action" value="save_run">Spara och kör nu</button>
+<span class="muted">&nbsp;Ändringar gäller från nästa körning.</span></div>"""
+    body = f"""{message(note, ok)}{preview_html}
+<form method="post" action="/config">{hidden(session)}{form}{buttons}</form>"""
+    return page("Inställningar", body, session, "/config")
+
+
+def json_page(session, text=None, note="", ok=True, preview_html=""):
+    """Return the raw JSON editor."""
     if text is None:
         text = read_config_text()
     types = ", ".join(sorted(core.KNOWN_TYPES))
     body = f"""{message(note, ok)}
-<div class="card"><h1>Inställningar (config.json)</h1>
-<form method="post" action="/config">{hidden(session)}
+<div class="card"><h1>Avancerat: config.json direkt</h1>
+<p class="muted">Samma inställningar som på sidan Inställningar, som JSON.</p>
+<form method="post" action="/config/json">{hidden(session)}
 <textarea name="config" spellcheck="false">{esc(text)}</textarea>
 <p><button name="action" value="preview" class="alt">Kontrollera och förhandsgranska</button>
 <button name="action" value="save">Spara</button>
@@ -309,7 +359,7 @@ def config_page(session, text=None, note="", ok=True, preview_html=""):
 Typer och krav: {esc(types)}.</p></div>
 {preview_html}
 <div class="card"><h2>Kommuner och stadsdelar i flödet just nu</h2>{places_help()}</div>"""
-    return page("Inställningar", body, session, "/config")
+    return page("Avancerat", body, session, "/config/json")
 
 
 def log_page(session):
@@ -362,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")  # "no-referrer" makes browsers send Origin: null
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; style-src 'unsafe-inline'; "
@@ -387,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY:
             raise ValueError("Request too large")
         data = self.rfile.read(length).decode("utf-8", "replace")
-        return {k: v[0] for k, v in parse_qs(data, keep_blank_values=True).items()}
+        return parse_qs(data, keep_blank_values=True)
 
     def same_origin(self):
         """Reject cross-site POSTs (in addition to the CSRF token)."""
@@ -418,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(status_page(session, note, ok))
         elif path == "/config":
             self.send_html(config_page(session, note=note, ok=ok))
+        elif path == "/config/json":
+            self.send_html(json_page(session, note=note, ok=ok))
         elif path == "/log":
             self.send_html(log_page(session))
         elif path == "/login":
@@ -446,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
         if session is None:
             self.redirect("/login")
             return
-        if not hmac.compare_digest(form.get("csrf", ""), csrf_token(session)):
+        if not hmac.compare_digest(first(form, "csrf"), csrf_token(session)):
             self.send_html(page("Fel", "<p>Ogiltigt formulär, ladda om sidan.</p>"), 403)
             return
 
@@ -458,7 +510,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/testmail":
             self.test_mail()
         elif path == "/config":
-            self.config(session, form)
+            self.config_form(session, form)
+        elif path == "/config/json":
+            self.config_json(session, form)
         else:
             self.send_html(page("Saknas", "<p>Sidan finns inte.</p>", session), 404)
 
@@ -473,7 +527,7 @@ class Handler(BaseHTTPRequestHandler):
             print(f"admin: login blocked for {ip} (too many attempts)")
             self.send_html(login_page("För många försök. Vänta några minuter."), 429)
             return
-        if not check_password(form.get("password", "")):
+        if not check_password(first(form, "password")):
             FAILS.append((now, ip))
             print(f"admin: failed login from {ip}")
             time.sleep(1)
@@ -510,18 +564,63 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self.redirect("/?ok=0&msg=" + _q(f"Testmejlet misslyckades: {e}"))
 
-    def config(self, session, form):
-        """Check, preview or save the configuration."""
-        text = form.get("config", "")
-        action = form.get("action", "preview")
+    def config_form(self, session, form):
+        """Check, preview, extend or save the settings form."""
+        action = first(form, "action") or "preview"
+        raw, errors = admin_form.parse(form, read_raw())
+        if action == "add":
+            raw["queries"].append(admin_form.new_query(raw))
+            self.send_html(config_page(
+                session, raw, "Ny sökning tillagd längst ner (inte sparad än).", True))
+            return
+        if errors:
+            self.send_html(config_page(session, raw, "Fel: " + "; ".join(errors), False), 400)
+            return
+        text = json.dumps(raw, indent=2, ensure_ascii=False)
+        try:
+            config = core.load_config(text)
+            core.resolve_destination(config)
+        except Exception as e:
+            self.send_html(config_page(session, raw, f"Fel: {e}", False), 400)
+            return
+        if action == "preview":
+            try:
+                html_ = preview(config)
+            except Exception as e:
+                traceback.print_exc()
+                html_ = message(f"Förhandsgranskningen misslyckades: {e}", False)
+            self.send_html(config_page(
+                session, raw, "Inställningarna är giltiga (inte sparade än). "
+                "Träffarna visas överst.", True, html_))
+            return
+        self.save(text, action, "/config")
+
+    def save(self, text, action, back):
+        """Save config.json and redirect (optionally starting a run)."""
+        try:
+            save_config_text(text)
+        except OSError as e:
+            self.redirect(back + "?ok=0&msg=" + _q(f"Kunde inte spara: {e}"))
+            return
+        print("admin: config.json saved")
+        if action == "save_run" and not core.RUN_LOCK.locked():
+            core.WAKE.set()
+            self.redirect("/?msg=" + _q("Sparat. Körningen startar."))
+        else:
+            self.redirect(back + "?msg=" + _q("Sparat. Gäller från nästa körning."))
+
+    def config_json(self, session, form):
+        """Check, preview or save the configuration as JSON."""
+        text = first(form, "config")
+        action = first(form, "action") or "preview"
         try:
             config = core.load_config(text)
             core.resolve_destination(config)
         except core.ConfigError as e:
-            self.send_html(config_page(session, text, f"Fel: {e}", False), 400)
+            self.send_html(json_page(session, text, f"Fel: {e}", False), 400)
             return
         except Exception as e:
-            self.send_html(config_page(session, text, f"Fel: {e}", False), 400)
+            self.send_html(json_page(session, text, f"Fel: {e}", False), 400)
             return
 
         if action == "preview":
@@ -530,22 +629,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 traceback.print_exc()
                 html_ = message(f"Förhandsgranskningen misslyckades: {e}", False)
-            self.send_html(config_page(
+            self.send_html(json_page(
                 session, text, "Inställningarna är giltiga (inte sparade än).", True, html_))
             return
+        # Save pretty-printed, so the file stays readable.
+        self.save(json.dumps(json.loads(text), indent=2, ensure_ascii=False),
+                  action, "/config/json")
 
-        try:
-            # Save pretty-printed, so the file stays readable.
-            save_config_text(json.dumps(json.loads(text), indent=2, ensure_ascii=False))
-        except OSError as e:
-            self.send_html(config_page(session, text, f"Kunde inte spara: {e}", False), 500)
-            return
-        print("admin: config.json saved")
-        if action == "save_run" and not core.RUN_LOCK.locked():
-            core.WAKE.set()
-            self.redirect("/?msg=" + _q("Sparat. Körningen startar."))
-        else:
-            self.redirect("/config?msg=" + _q("Sparat. Gäller från nästa körning."))
+
+def first(form, key):
+    """Return the first value of a posted field, or ""."""
+    values = form.get(key)
+    return values[0] if values else ""
 
 
 def _q(text):
