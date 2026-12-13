@@ -147,6 +147,16 @@ The container checks every 60 minutes (`BF_NOTIFY_INTERVAL_MINUTES`).
 `mkdir -p config && cp config.json config/`); changes apply from the next
 run. State is kept in `./state`.
 
+### Emails
+
+Emails are sent as HTML with a plain-text alternative. Each listing shows
+address, area, facts, your chance in the queue (from last year's
+allocations of similar apartments: good if your queue time beats the 75 %
+mark, some if it beats the 25 % mark), travel time and links to the
+listing, the route and a map. With `PUBLIC_URL` set (and the admin page
+running) the plain-text links are shortened to `PUBLIC_URL/l/<code>`;
+codes are kept in `links.json` for 90 days after their last use.
+
 ### Admin page
 
 Set `ADMIN_PASSWORD` (at least 12 characters) in `.env` to start a small

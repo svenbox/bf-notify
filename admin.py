@@ -351,8 +351,8 @@ def preview(config):
     for query in config["queries"]:
         hits = [a for a in apartments if core.matches_query(a, query, skip, config)]
         ranked = core.rank(hits, query, config)
-        blocks = "\n\n".join(
-            core.format_apartment(a, query, config) for a in ranked[:PREVIEW_LIMIT]
+        blocks = "".join(
+            core.format_apartment_html(a, query, config) for a in ranked[:PREVIEW_LIMIT]
         )
         more = (f'<p class="muted">… och {len(hits) - PREVIEW_LIMIT} till.</p>'
                 if len(hits) > PREVIEW_LIMIT else "")
@@ -366,7 +366,7 @@ def preview(config):
         out.append(
             f'<details class="card"><summary><strong>{esc(query["name"])}: {len(hits)} '
             f'annons(er) matchar nu</strong> <span class="muted">(klicka för att visa)</span>'
-            f'</summary>{note}<pre>{esc(blocks) or "–"}</pre>{more}</details>'
+            f'</summary>{note}<div class="mail">{blocks or "–"}</div>{more}</details>'
         )
     return "".join(out)
 
@@ -503,6 +503,17 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/health":
             self.send_response(204)
+            self.end_headers()
+            return
+        if path.startswith("/l/"):
+            # Short links from the emails; public, only known codes.
+            url = core.resolve_short(path[3:])
+            if not url:
+                self.send_error(404)
+                return
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             return
         if path == "/admin.js":

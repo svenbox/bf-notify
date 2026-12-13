@@ -728,79 +728,204 @@ def _fmt_range(bounds, unit):
     return f"{_num(low)}-{_num(high)} {unit}"
 
 
-def format_apartment(apt, query, config, live=False):
-    """Format one listing as a block of the email.
+MONTHS_SV = ["jan", "feb", "mar", "apr", "maj", "jun", "jul", "aug", "sep",
+             "okt", "nov", "dec"]
+CHANCE_COLORS = {"god chans": "#1a7f37", "viss chans": "#9a6700",
+                 "liten chans": "#b42318"}
+
+
+def _short_date(text):
+    """Format an ISO date as '14 dec'."""
+    try:
+        d = date.fromisoformat(str(text)[:10])
+    except ValueError:
+        return str(text)
+    return f"{d.day} {MONTHS_SV[d.month - 1]}"
+
+
+def describe_apartment(apt, query, config, live=False):
+    """Collect what the email says about one listing.
 
     With live=True (and queue_start set), the listing page is read to show
-    where you would be in the queue right now.
+    where you would be in the queue right now, and the travel time is
+    looked up.
     """
     ranges = apartment_ranges(apt)
-    title = f"{apt.get('Gatuadress') or '?'}, {apt.get('Stadsdel')} ({apt.get('Kommun')})"
+    info = {
+        "address": apt.get("Gatuadress") or "?",
+        "area": f"{apt.get('Stadsdel')}, {apt.get('Kommun')}",
+        "url": f"{BASE_URL}{apt.get('Url', '')}",
+        "tier": None,
+    }
     tiers = query.get("area_tiers") or []
     if tiers:
         tier = tier_of(apt, query)
-        title += f"  [nivå {tier + 1}]" if tier < len(tiers) else "  [övrigt område]"
+        info["tier"] = f"prio {tier + 1}" if tier < len(tiers) else None
 
     facts = [
         _fmt_range(ranges["rooms"], "rum"),
-        _fmt_range(ranges["size"], "m2"),
+        _fmt_range(ranges["size"], "m²"),
         _fmt_range(ranges["rent"], "kr/mån"),
     ]
     if apt.get("Vaning") is not None:
-        facts.append(f"vån {apt['Vaning']}")
+        facts.append("bottenvåning" if apt["Vaning"] == 0 else f"vån {apt['Vaning']}")
     facts += [name for flag, name in (("Balkong", "balkong"), ("Hiss", "hiss"))
               if apt.get(flag)]
-    kinds = [name for flag, name in (
+    facts += [name for flag, name in (
         ("Nyproduktion", "nyproduktion"), ("Korttid", "korttid"),
         ("BostadSnabbt", "bostad snabbt"), ("BehallerKotid", "behåller kötid"),
         ("Ungdom", "ungdom"), ("Student", "student"), ("Senior", "senior"),
     ) if apt.get(flag)]
-    facts += kinds
     count = apt.get("Antal") or 1
     if count > 1:
         facts.append(f"{count} lägenheter")
+    info["facts"] = facts
 
-    lines = [title, "  " + " · ".join(facts)]
-
+    # Queue: where similar apartments went last year, and your chance.
     years = queue_years(config)
     q1, q3 = queue_history(apt)
+    info["queue"] = info["chance"] = None
     if q1 is not None:
-        line = f"  Kötid liknande senaste året: 25 % < {q1} år, 75 % < {q3} år"
+        span = f"{_num(q1)}–{_num(q3)} år" if q3 is not None and q3 != q1 else f"{_num(q1)} år"
         if years is not None:
-            line += f" (du: {_num(round(years, 1))} år)"
-        lines.append(line)
+            info["queue"] = f"du har {_num(round(years, 1))} år, liknande gick till {span} förra året"
+            info["chance"] = ("god chans" if q3 is not None and years >= q3
+                              else "viss chans" if years >= q1 else "liten chans")
+        else:
+            info["queue"] = f"liknande gick till {span} förra året"
+    info["now"] = None
     if years is not None and (live or "_queue_dates" in apt):
         position = queue_position(apt, config)
         if position is not None:
             pos, shown = position
-            dates = ", ".join(d.isoformat() for d in apt["_queue_dates"]) or "inga ännu"
             if pos <= shown or shown < QUEUE_DATES_SHOWN:
-                where = f"nr {pos}"
+                info["now"] = f"du vore nr {pos} i kön"
             else:
-                where = f"efter de {shown} som visas"
-            lines.append(f"  Längsta anmälda nu: {dates} -> du vore {where}")
+                info["now"] = f"du vore nr {shown + 1} eller senare i kön"
 
+    # Location.
+    info["travel"] = None
+    links = [("Annonsen", info["url"])]
     km = distance_km(apt, config.get("destination"))
     lat, lon = apt.get("KoordinatLatitud"), apt.get("KoordinatLongitud")
     if km is not None:
         dest = config["destination"]
         minutes = travel_minutes(apt, config) if live else None
-        travel = (f"{minutes} min kollektivt (framme {dest['arrive_by']} en vardag), "
-                  if minutes is not None else "")
+        parts = ([f"{minutes} min kollektivt"] if minutes is not None else [])
+        parts.append(f"{_num(round(km, 1))} km fågelväg")
+        info["travel"] = f"Till {dest['name']}: " + ", ".join(parts)
         target = quote_plus(dest.get("address") or f"{dest['lat']},{dest['lon']}")
-        lines.append(
-            f"  Till {dest['name']}: {travel}{_num(round(km, 1))} km fågelvägen"
-        )
-        lines.append(
-            f"  Resväg: https://www.google.com/maps/dir/?api=1&origin={lat},{lon}"
-            f"&destination={target}&travelmode=transit"
-        )
+        links.append(("Resväg", f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}"
+                                f"&destination={target}&travelmode=transit"))
     if lat is not None and lon is not None:
-        lines.append(f"  Karta: https://www.google.com/maps/search/?api=1&query={lat},{lon}")
-    if apt.get("AnnonseradTill"):
-        lines.append(f"  Sista dag att anmäla: {apt['AnnonseradTill']}")
-    lines.append(f"  {BASE_URL}{apt.get('Url', '')}")
+        links.append(("Karta", f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"))
+    info["links"] = links
+    info["deadline"] = (_short_date(apt["AnnonseradTill"])
+                        if apt.get("AnnonseradTill") else None)
+    return info
+
+
+def format_apartment(apt, query, config, live=False, shorten=False):
+    """Format one listing as plain text (the text part of the email)."""
+    info = describe_apartment(apt, query, config, live)
+    link = short_url if shorten else (lambda u: u)
+    title = f"{info['address']}, {info['area']}"
+    if info["tier"]:
+        title += f"  [{info['tier']}]"
+    lines = [title, "  " + " · ".join(info["facts"])]
+    if info["queue"]:
+        chance = f" → {info['chance']}" if info["chance"] else ""
+        lines.append(f"  Kötid: {info['queue']}{chance}")
+    if info["now"]:
+        lines.append(f"  Anmälda nu: {info['now']}")
+    if info["travel"]:
+        lines.append(f"  {info['travel']}")
+    if info["deadline"]:
+        lines.append(f"  Sista dag att anmäla: {info['deadline']}")
+    lines += [f"  {name}: {link(url)}" for name, url in info["links"]]
     return "\n".join(lines)
+
+
+def format_apartment_html(apt, query, config, live=False):
+    """Format one listing as an HTML block (inline styles for mail clients)."""
+    e = html.escape
+    info = describe_apartment(apt, query, config, live)
+    tier = (f' <span style="font-size:12px;color:#fff;background:#0969da;border-radius:8px;'
+            f'padding:1px 7px">{e(info["tier"])}</span>' if info["tier"] else "")
+    rows = [f'<div style="color:#444">{e(" · ".join(info["facts"]))}</div>']
+    if info["queue"]:
+        chance = ""
+        if info["chance"]:
+            color = CHANCE_COLORS[info["chance"]]
+            chance = f' – <b style="color:{color}">{e(info["chance"])}</b>'
+        rows.append(f'<div>Kötid: {e(info["queue"])}{chance}</div>')
+    if info["now"]:
+        rows.append(f'<div>Anmälda nu: {e(info["now"])}</div>')
+    if info["travel"]:
+        rows.append(f'<div>{e(info["travel"])}</div>')
+    links = " · ".join(f'<a href="{e(url)}" style="color:#0969da">{e(name)}</a>'
+                       for name, url in info["links"])
+    deadline = (f' <span style="color:#666">· sista dag {e(info["deadline"])}</span>'
+                if info["deadline"] else "")
+    rows.append(f'<div style="margin-top:4px">{links}{deadline}</div>')
+    return (f'<div style="margin:0 0 18px;padding:10px 12px;border-left:3px solid #0969da;'
+            f'background:#f6f8fa">'
+            f'<div style="font-size:16px"><a href="{e(info["url"])}" style="color:#111;'
+            f'font-weight:bold;text-decoration:none">{e(info["address"])}</a>{tier}'
+            f'<span style="color:#666"> · {e(info["area"])}</span></div>'
+            + "".join(rows) + "</div>")
+
+
+def html_email(title, sections):
+    """Wrap (heading, [blocks]) sections in a simple HTML email."""
+    e = html.escape
+    body = "".join(
+        (f'<h2 style="font-size:17px;margin:22px 0 10px">{e(heading)}</h2>' if heading else "")
+        + "".join(blocks)
+        for heading, blocks in sections
+    )
+    return (f'<!DOCTYPE html><html><head><meta charset="utf-8"></head><body style="margin:0;padding:16px;font-family:-apple-system,'
+            f'Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45;color:#111">'
+            f'<div style="max-width:640px">{f"<h1 style=\"font-size:19px\">{e(title)}</h1>" if title else ""}'
+            f'{body}<p style="color:#888;font-size:12px;margin-top:24px">Skickat av bf-notify. '
+            f'Sorterat efter prioritet, chans i kön och hyra.</p></div></body></html>')
+
+
+# ---------------------------------------------------------------------------
+# Short links
+# ---------------------------------------------------------------------------
+
+SHORT_LINK_DAYS = 90
+_LINK_LOCK = threading.Lock()
+
+
+def short_url(url):
+    """Return a short link for the plain-text email.
+
+    Needs PUBLIC_URL (where the admin server is reachable, e.g.
+    https://bostad.example.com); it then redirects /l/<code> to the URL.
+    Without it the URL is returned as is.
+    """
+    public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+    if not public:
+        return url
+    import base64
+    import hashlib
+    code = base64.urlsafe_b64encode(hashlib.sha256(url.encode()).digest())[:7].decode()
+    today = date.today().isoformat()
+    with _LINK_LOCK:
+        links = read_json("links.json", {})
+        cutoff = (date.today() - timedelta(days=SHORT_LINK_DAYS)).isoformat()
+        links = {k: v for k, v in links.items() if v[1] >= cutoff}
+        links[code] = [url, today]
+        write_json("links.json", links)
+    return f"{public}/l/{code}"
+
+
+def resolve_short(code):
+    """Return the URL for a short-link code, or None."""
+    entry = read_json("links.json", {}).get(code)
+    return entry[0] if entry else None
 
 
 def smtp_connection():
@@ -837,8 +962,8 @@ def recipients(config=None):
     return [a.strip() for a in os.environ.get("EMAIL_TO", "").split(",") if a.strip()]
 
 
-def send_mail(subject, body, to=None):
-    """Send one plain-text email to the given (or default) recipients."""
+def send_mail(subject, body, to=None, html_body=None):
+    """Send one email (plain text, plus HTML if given) to the recipients."""
     to = to or recipients()
     if not to:
         fail("No email recipients: set email_to in config.json or EMAIL_TO")
@@ -847,6 +972,8 @@ def send_mail(subject, body, to=None):
     msg["From"] = os.environ["EMAIL_FROM"]
     msg["To"] = ", ".join(to)
     msg.set_content(body)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
     with smtp_connection() as smtp:
         smtp.send_message(msg)
 
@@ -854,12 +981,12 @@ def send_mail(subject, body, to=None):
 def send_email(query, apartments, config):
     """Send an email about new apartments for one query."""
     live = len(apartments) <= LIVE_QUEUE_MAX
-    body = "\n\n".join(
-        format_apartment(a, query, config, live)
-        for a in rank(apartments, query, config)
-    )
-    send_mail(f"New apartments: {query['name']} ({len(apartments)})", body,
-              recipients(config))
+    ranked = rank(apartments, query, config)
+    body = "\n\n".join(format_apartment(a, query, config, live, True) for a in ranked)
+    page = html_email("", [(f"{query['name']}: {len(ranked)} nya",
+                            [format_apartment_html(a, query, config, live) for a in ranked])])
+    word = "ny lägenhet" if len(ranked) == 1 else "nya lägenheter"
+    send_mail(f"{len(ranked)} {word}: {query['name']}", body, recipients(config), page)
 
 
 # ---------------------------------------------------------------------------
@@ -968,7 +1095,7 @@ def send_digest(config, apartments, now, kind="digest"):
     queries = [q for q in config["queries"] if q["notify"] == kind]
     by_key = {listing_key(a): a for a in apartments}
     today = now.date().isoformat()
-    sections, total = [], 0
+    sections, html_sections, total = [], [], 0
     pending_count = sum(
         len(read_json(f"pending_{q['id']}.json", {})) for q in queries
     )
@@ -981,15 +1108,17 @@ def send_digest(config, apartments, now, kind="digest"):
         ]
         if current:
             total += len(current)
-            blocks = [format_apartment(a, query, config, live)
-                      for a in rank(current, query, config)]
+            ranked = rank(current, query, config)
+            blocks = [format_apartment(a, query, config, live, True) for a in ranked]
             header = f"== {query['name']} ({len(current)}) =="
             sections.append(header + "\n\n" + "\n\n".join(blocks))
+            html_sections.append((f"{query['name']} ({len(current)})",
+                                  [format_apartment_html(a, query, config, live) for a in ranked]))
 
     if sections:
         print(f"Sending {info['log']} ({total} listing(s))")
         send_mail(f"{info['title']}: {total} lägenheter", "\n\n\n".join(sections),
-                  recipients(config))
+                  recipients(config), html_email(info["title"], html_sections))
     else:
         print(f"{info['log'].capitalize()}: nothing to send")
 
