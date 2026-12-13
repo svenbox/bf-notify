@@ -256,7 +256,12 @@ def status_page(session, note="", ok=True):
         queries, digest_text, queue = "", "–", "–"
         cfg_error = message(f"Inställningarna har ett fel: {e}", False)
 
-    smtp = "inställt" if os.environ.get("SMTP_SERVER") and os.environ.get("EMAIL_TO") else "saknas"
+    try:
+        to = core.recipients(core.load_config())
+    except core.ConfigError:
+        to = core.recipients()
+    smtp = ("utskick inställt" if os.environ.get("SMTP_SERVER") else "utskick saknas (SMTP)")
+    smtp += " – till " + (", ".join(to) if to else "ingen mottagare!")
     pending = 0
     for path in core.STATE_DIR.glob("pending_*.json"):
         try:
@@ -361,7 +366,8 @@ def config_page(session, raw=None, note="", ok=True, preview_html="", place_data
     """Return the form-based settings editor."""
     if raw is None:
         raw = read_raw()
-    form = admin_form.render(raw, place_data or places(), os.environ.get("BF_QUEUE_START"))
+    form = admin_form.render(raw, place_data or places(), os.environ.get("BF_QUEUE_START"),
+                             os.environ.get("EMAIL_TO"))
     buttons = f"""<div class="card" style="position:sticky;bottom:0;z-index:1">
 <button name="action" value="preview" class="alt" formaction="/config#preview">Förhandsgranska</button>
 <button name="action" value="add" class="alt">+ Lägg till sökning</button>
@@ -598,12 +604,14 @@ class Handler(BaseHTTPRequestHandler):
     def test_mail(self):
         """Send a test email."""
         try:
+            to = core.recipients(core.load_config())
             core.send_mail(
                 "Testmejl från bf-notify",
                 f"Det här är ett testmejl från bf-notify, skickat "
                 f"{datetime.now():%Y-%m-%d %H:%M}.\n",
+                to,
             )
-            self.redirect("/?msg=" + _q(f"Testmejl skickat till {os.environ.get('EMAIL_TO')}."))
+            self.redirect("/?msg=" + _q(f"Testmejl skickat till {', '.join(to)}."))
         except Exception as e:
             traceback.print_exc()
             self.redirect("/?ok=0&msg=" + _q(f"Testmejlet misslyckades: {e}"))

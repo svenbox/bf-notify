@@ -267,7 +267,7 @@ def relevant_areas(query, places):
     return munis + [d for d in districts if d not in munis]
 
 
-def render(raw, places, env_queue_start=None):
+def render(raw, places, env_queue_start=None, env_email_to=None):
     """Return the form (without the <form> tag) for a raw config dict."""
     dest = raw.get("destination") or {}
     digest = raw.get("digest") or {}
@@ -278,6 +278,16 @@ def render(raw, places, env_queue_start=None):
     )
     env_note = (f'<p class="hint">Kötiden sätts av miljövariabeln BF_QUEUE_START '
                 f'({esc(env_queue_start)}) och går före fältet.</p>' if env_queue_start else "")
+    email_to = raw.get("email_to") or []
+    if isinstance(email_to, str):
+        email_to = [email_to]
+    email_fields = "".join(
+        f'<input type="email" class="wide" name="email_to" value="{esc(a)}" '
+        f'placeholder="namn@exempel.se">'
+        for a in list(email_to) + ["", ""]
+    )
+    env_to = (f" Om alla fält är tomma används adressen i .env ({esc(env_email_to)})."
+              if env_email_to else " Minst en adress behövs.")
     queries = raw.get("queries") or []
     out = [f'<style>{STYLE}</style>',
            f'<input type="hidden" name="qcount" value="{len(queries)}">',
@@ -291,6 +301,10 @@ def render(raw, places, env_queue_start=None):
 <label>Adress <input type="text" class="wide" name="dest_address" value="{esc(dest.get("address") or "")}" placeholder="Sveavägen 44, Stockholm"></label>
 <label>Framme kl. <input type="time" name="dest_arrive_by" value="{esc(dest.get("arrive_by") or "08:30")}"></label></div>
 <p class="hint">Lämna adressen tom om du inte vill mäta avstånd.</p></fieldset>
+<fieldset><legend>Mejlen skickas till</legend>
+<div class="row">{email_fields}</div>
+<p class="hint">En adress per fält. Spara för att få fler tomma fält.{env_to}</p>
+</fieldset>
 <fieldset><legend>Veckosammanfattning</legend>
 <div class="row"><label>Skickas <select name="digest_weekday">{day_opts}</select></label>
 <label>från kl. <input type="number" name="digest_hour" min="0" max="23" value="{esc(digest.get("hour", 17))}"></label></div>
@@ -375,6 +389,11 @@ def parse(form, base, places=None):
     hour = _number(form, "digest_hour", "Veckosammanfattningens klockslag", errors, int)
     raw["digest"] = {"weekday": _first(form, "digest_weekday") or "sunday",
                      "hour": 17 if hour is None else hour}
+    email_to = list(dict.fromkeys(a.strip() for a in form.get("email_to", []) if a.strip()))
+    if email_to:
+        raw["email_to"] = email_to
+    else:
+        raw.pop("email_to", None)
     raw["skip_incomplete"] = bool(form.get("skip_incomplete"))
     raw["notify_existing_on_first_run"] = bool(form.get("notify_existing_on_first_run"))
 

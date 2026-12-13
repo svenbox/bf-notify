@@ -228,6 +228,11 @@ its own tracking and sends a separate email.
   (lowest/highest); the range is used for filtering and is not counted as
   missing. A range matches if it overlaps your limits.
 
+**`email_to`**
+- List of recipients, e.g. `["you@example.com", "partner@example.com"]`
+- Overrides the `EMAIL_TO` environment variable (which may also hold
+  several comma-separated addresses); editable on the admin page
+
 **`notify_existing_on_first_run`**
 - Default `false`: the first run only records current matches
 - Set to `true` to be emailed all current matches on the first run

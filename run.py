@@ -79,6 +79,7 @@ KNOWN_TYPES = {
 }
 
 FILTER_PAIRS = ("municipalities", "districts", "types")
+EMAIL_RE = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
 RANGE_FIELDS = ("size", "rooms", "rent", "floor")
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday",
             "saturday", "sunday"]
@@ -171,6 +172,18 @@ def load_config(raw=None):
         "weekday": WEEKDAYS.index(weekday),
         "hour": int(digest.get("hour", 17)),
     }
+
+    email_to = config.get("email_to")
+    if email_to is not None:
+        if isinstance(email_to, str):
+            email_to = [email_to]
+        if not isinstance(email_to, list):
+            fail("email_to must be a list of email addresses")
+        email_to = [str(a).strip() for a in email_to if str(a).strip()]
+        bad = [a for a in email_to if not EMAIL_RE.fullmatch(a)]
+        if bad:
+            fail(f"Not a valid email address: {', '.join(bad)}")
+        config["email_to"] = email_to
 
     destination = config.get("destination")
     if destination is not None:
@@ -801,12 +814,26 @@ def smtp_connection():
     return smtp
 
 
-def send_mail(subject, body):
-    """Send one plain-text email."""
+def recipients(config=None):
+    """Return the email recipients.
+
+    email_to in config.json (editable on the admin page) wins; otherwise
+    the EMAIL_TO environment variable (comma-separated).
+    """
+    if config and config.get("email_to"):
+        return list(config["email_to"])
+    return [a.strip() for a in os.environ.get("EMAIL_TO", "").split(",") if a.strip()]
+
+
+def send_mail(subject, body, to=None):
+    """Send one plain-text email to the given (or default) recipients."""
+    to = to or recipients()
+    if not to:
+        fail("No email recipients: set email_to in config.json or EMAIL_TO")
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = os.environ["EMAIL_FROM"]
-    msg["To"] = os.environ["EMAIL_TO"]
+    msg["To"] = ", ".join(to)
     msg.set_content(body)
     with smtp_connection() as smtp:
         smtp.send_message(msg)
@@ -819,7 +846,8 @@ def send_email(query, apartments, config):
         format_apartment(a, query, config, live)
         for a in rank(apartments, query, config)
     )
-    send_mail(f"New apartments: {query['name']} ({len(apartments)})", body)
+    send_mail(f"New apartments: {query['name']} ({len(apartments)})", body,
+              recipients(config))
 
 
 # ---------------------------------------------------------------------------
@@ -942,7 +970,8 @@ def send_digest(config, apartments, now):
 
     if sections:
         print(f"Sending weekly digest ({total} listing(s))")
-        send_mail(f"Veckosammanfattning: {total} lägenheter", "\n\n\n".join(sections))
+        send_mail(f"Veckosammanfattning: {total} lägenheter", "\n\n\n".join(sections),
+                  recipients(config))
     else:
         print("Weekly digest: nothing to send")
 
