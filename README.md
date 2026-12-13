@@ -251,6 +251,9 @@ its own tracking and sends a separate email.
 **`include_districts`**
 - List of districts to include in results
 - Example: `["Södermalm", "Långholmen"]`
+- A municipality name here stands for all of its districts, e.g.
+  `["Södermalm", "Solna"]` is Södermalm plus all of Solna (this is what
+  "Hela …" on the admin page saves)
 
 **`exclude_districts`**
 - List of districts to exclude from results

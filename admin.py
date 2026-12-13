@@ -147,6 +147,38 @@ input[type=password]{font:inherit;padding:.35em;width:16em}
 """
 
 
+# Small conveniences for the settings form; it also works without them.
+SCRIPT = """
+document.querySelectorAll('input[data-whole]').forEach(function (whole) {
+  var group = whole.closest('details');
+  function sync() {
+    group.querySelectorAll('input[data-district]').forEach(function (box) {
+      box.disabled = whole.checked;
+      if (whole.checked) box.checked = true;
+    });
+  }
+  whole.addEventListener('change', function () {
+    if (!whole.checked) {
+      group.querySelectorAll('input[data-district]').forEach(function (box) { box.checked = false; });
+    }
+    sync();
+  });
+  sync();
+});
+// Ticking a box while "Alla" is chosen switches to "Bara de markerade".
+document.querySelectorAll('fieldset').forEach(function (set) {
+  var modes = set.querySelector('[data-modes]');
+  if (!modes) return;
+  set.querySelectorAll('input[type=checkbox]').forEach(function (box) {
+    box.addEventListener('change', function () {
+      var all = modes.querySelector('input[value=all]');
+      if (box.checked && all.checked) modes.querySelector('input[value=include]').checked = true;
+    });
+  });
+});
+"""
+
+
 def page(title, body, session=None, active=""):
     """Wrap page content in the layout."""
     nav = ""
@@ -325,19 +357,22 @@ def preview(config):
     return "".join(out)
 
 
-def config_page(session, raw=None, note="", ok=True, preview_html=""):
+def config_page(session, raw=None, note="", ok=True, preview_html="", place_data=None):
     """Return the form-based settings editor."""
     if raw is None:
         raw = read_raw()
-    form = admin_form.render(raw, places(), os.environ.get("BF_QUEUE_START"))
+    form = admin_form.render(raw, place_data or places(), os.environ.get("BF_QUEUE_START"))
     buttons = f"""<div class="card" style="position:sticky;bottom:0;z-index:1">
-<button name="action" value="preview" class="alt">Förhandsgranska</button>
+<button name="action" value="preview" class="alt" formaction="/config#preview">Förhandsgranska</button>
 <button name="action" value="add" class="alt">+ Lägg till sökning</button>
 <button name="action" value="save">Spara</button>
 <button name="action" value="save_run">Spara och kör nu</button>
 <span class="muted">&nbsp;Ändringar gäller från nästa körning.</span></div>"""
-    body = f"""{message(note, ok)}{preview_html}
-<form method="post" action="/config">{hidden(session)}{form}{buttons}</form>"""
+    if preview_html:
+        preview_html = f'<div id="preview"><h1>Förhandsgranskning</h1>{preview_html}</div>'
+    body = f"""{message(note, ok)}
+<form method="post" action="/config">{hidden(session)}{form}{buttons}</form>
+{preview_html}<script src="/admin.js" defer></script>"""
     return page("Inställningar", body, session, "/config")
 
 
@@ -415,7 +450,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")  # "no-referrer" makes browsers send Origin: null
         self.send_header("X-Robots-Tag", "noindex, nofollow")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; "
+                         "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; "
                          "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         if cookie is not None:
             self.send_header("Set-Cookie", cookie)
@@ -453,6 +488,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self.send_response(204)
             self.end_headers()
+            return
+        if path == "/admin.js":
+            data = SCRIPT.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
             return
         session = self.session()
         if session is None:
@@ -567,21 +611,25 @@ class Handler(BaseHTTPRequestHandler):
     def config_form(self, session, form):
         """Check, preview, extend or save the settings form."""
         action = first(form, "action") or "preview"
-        raw, errors = admin_form.parse(form, read_raw())
+        place_data = places()
+        raw, errors = admin_form.parse(form, read_raw(), place_data)
         if action == "add":
             raw["queries"].append(admin_form.new_query(raw))
             self.send_html(config_page(
-                session, raw, "Ny sökning tillagd längst ner (inte sparad än).", True))
+                session, raw, "Ny sökning tillagd längst ner (inte sparad än).", True,
+                place_data=place_data))
             return
         if errors:
-            self.send_html(config_page(session, raw, "Fel: " + "; ".join(errors), False), 400)
+            self.send_html(config_page(session, raw, "Fel: " + "; ".join(errors), False,
+                                       place_data=place_data), 400)
             return
         text = json.dumps(raw, indent=2, ensure_ascii=False)
         try:
             config = core.load_config(text)
             core.resolve_destination(config)
         except Exception as e:
-            self.send_html(config_page(session, raw, f"Fel: {e}", False), 400)
+            self.send_html(config_page(session, raw, f"Fel: {e}", False,
+                                       place_data=place_data), 400)
             return
         if action == "preview":
             try:
@@ -591,7 +639,7 @@ class Handler(BaseHTTPRequestHandler):
                 html_ = message(f"Förhandsgranskningen misslyckades: {e}", False)
             self.send_html(config_page(
                 session, raw, "Inställningarna är giltiga (inte sparade än). "
-                "Träffarna visas överst.", True, html_))
+                "Träffarna visas längst ner.", True, html_, place_data))
             return
         self.save(text, action, "/config")
 

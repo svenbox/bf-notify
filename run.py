@@ -592,13 +592,14 @@ def matches_query(apt, query, skip_incomplete, config=None):
         if any(ranges[f][0] is None for f in ("size", "rooms", "rent")):
             return False
 
-    for kind, value in (("municipalities", municipality),
-                        ("districts", district)):
+    # A municipality name in the district lists means all its districts.
+    for kind, values in (("municipalities", {municipality}),
+                         ("districts", {district, municipality})):
         include = query.get(f"include_{kind}")
         exclude = query.get(f"exclude_{kind}")
-        if exclude is not None and value in {_norm(x) for x in exclude}:
+        if exclude is not None and values & {_norm(x) for x in exclude}:
             return False
-        if include is not None and value not in {_norm(x) for x in include}:
+        if include is not None and not values & {_norm(x) for x in include}:
             return False
 
     # Type flags are not mutually exclusive: a listing can have several.

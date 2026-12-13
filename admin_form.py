@@ -51,7 +51,10 @@ STYLE = """
 fieldset{border:1px solid #e3e3df;border-radius:5px;margin:0 0 .8em;padding:.5em .9em .7em}
 legend{font-weight:600;padding:0 .3em}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(13em,1fr));gap:.1em .8em;margin:.3em 0}
-label.chk{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+label.chk,label.whole{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+label.whole{font-weight:600;grid-column:1/-1}
+.prio{display:grid;grid-template-columns:repeat(auto-fill,minmax(17em,1fr));gap:.2em 1em}
+.prio label{display:flex;justify-content:space-between;gap:.5em;align-items:center}
 .modes label{margin-right:1.2em}
 .row{display:flex;flex-wrap:wrap;gap:.5em 1.5em;align-items:center;margin:.3em 0}
 .row label{white-space:nowrap}
@@ -76,11 +79,11 @@ def _v(value):
     return f"{value:g}" if isinstance(value, float) else str(value)
 
 
-def chk(name, value, checked, label, count=None):
+def chk(name, value, checked, label, count=None, attrs="", cls="chk"):
     """Return a checkbox with a label."""
     n = f' <span class="n">({count})</span>' if count is not None else ""
-    return (f'<label class="chk" title="{esc(label)}"><input type="checkbox" name="{name}" '
-            f'value="{esc(value)}"{" checked" if checked else ""}> {esc(label)}{n}</label>')
+    return (f'<label class="{cls}" title="{esc(label)}"><input type="checkbox" name="{name}" '
+            f'value="{esc(value)}"{" checked" if checked else ""} {attrs}> {esc(label)}{n}</label>')
 
 
 def radio(name, value, current, label):
@@ -106,7 +109,7 @@ def list_mode(query, kind):
 
 def modes(name, mode, what):
     """Return the all/only/except radio buttons for a list filter."""
-    return ('<div class="modes">'
+    return (f'<div class="modes" data-modes="{name}">'
             + radio(name, "all", mode, f"Alla {what}")
             + radio(name, "include", mode, "Bara de markerade")
             + radio(name, "exclude", mode, "Alla utom de markerade")
@@ -139,15 +142,26 @@ value="{esc(query.get("name", ""))}"></label></div>
     known = {d for ds in by_muni.values() for d in ds}
     groups = []
     for muni, districts in by_muni.items():
+        whole = muni in d_names
         selected = [d for d in districts if d in d_names]
-        boxes = "".join(chk(f"{p}_districts", d, d in d_names, d, n)
-                        for d, n in districts.items())
-        open_ = " open" if selected else ""
-        label = f"{esc(muni)}" + (f" – {len(selected)} markerade" if selected else "")
-        groups.append(f'<details{open_}><summary>{label}</summary><div class="grid">{boxes}</div></details>')
-    extra = [d for d in d_names if d not in known]
+        # "Hela kommunen" stores the municipality name, which matches all
+        # its districts, also ones that get listings later.
+        boxes = chk(f"{p}_districts", muni, whole, f"Hela {muni}",
+                    places["muni_count"].get(muni, 0), "data-whole", "whole")
+        boxes += "".join(
+            chk(f"{p}_districts", d, whole or d in d_names, d, n,
+                "data-district" + (" disabled" if whole else ""))
+            for d, n in districts.items()
+        )
+        open_ = " open" if whole or selected else ""
+        state = (" – hela kommunen" if whole
+                 else f" – {len(selected)} markerade" if selected else "")
+        groups.append(f'<details{open_}><summary>{esc(muni)}{state}</summary>'
+                      f'<div class="grid">{boxes}</div></details>')
+    extra = [d for d in d_names if d not in known and d not in by_muni]
     out.append(f'''<fieldset><legend>Stadsdelar</legend>{modes(f"{p}_districts_mode", d_mode, "stadsdelar")}
-<p class="hint">Stadsdelarna nedan är de som har annonser just nu, grupperade per kommun.</p>
+<p class="hint">Stadsdelarna nedan är de som har annonser just nu, grupperade per kommun.
+"Hela …" tar med kommunens alla stadsdelar, även sådana som får annonser senare.</p>
 {"".join(groups)}
 <div class="row"><label>Fler stadsdelar (kommaseparerade)
 <input type="text" class="wide" name="{p}_districts_extra" value="{esc(", ".join(extra))}"></label></div>
@@ -203,21 +217,54 @@ value="{esc(query.get("name", ""))}"></label></div>
 <label>Högst {num(f"{p}_max_travel_minutes", query.get("max_travel_minutes"))} minuter kollektivt</label></div>{hint}
 </fieldset>''')
 
-    tiers = [list(t) for t in (query.get("area_tiers") or [])]
-    while len(tiers) < 3:
-        tiers.append([])
-    labels = ["Högst prioritet", "Därefter", "Sedan"] + [f"Nivå {n}" for n in range(4, len(tiers) + 1)]
-    tier_rows = "".join(
-        f'<div class="row"><label>{labels[n]} <input type="text" class="wide" '
-        f'name="{p}_tier{n}" value="{esc(", ".join(t))}"></label></div>'
-        for n, t in enumerate(tiers)
+    level_of = {}
+    for n, tier in enumerate(query.get("area_tiers") or []):
+        for name in tier:
+            level_of.setdefault(name, n + 1)
+    areas = relevant_areas(query, places)
+    areas += [n for n in level_of if n not in areas]
+    selects = "".join(
+        f'<label>{esc(name)} <select name="{p}_prio">'
+        + "".join(
+            f'<option value="{f"{lvl}:{esc(name)}" if lvl else ""}"'
+            f'{" selected" if level_of.get(name, 0) == lvl else ""}>{text}</option>'
+            for lvl, text in PRIO_LEVELS
+        )
+        + "</select></label>"
+        for name in areas
     )
-    out.append(f'''<fieldset><legend>Prioritering i mejlen</legend>{tier_rows}
-<p class="hint">Stadsdelar eller kommuner, kommaseparerade. Sorterar bara, utesluter inget.</p></fieldset>''')
+    out.append(f'''<fieldset><legend>Prioritering i mejlen</legend>
+<div class="prio">{selects or '<span class="muted">Inga områden valda.</span>'}</div>
+<p class="hint">Annonser i högre prioriterade områden hamnar först i mejlen. Utesluter inget.
+Listan visar de områden sökningen gäller och uppdateras när du förhandsgranskar eller sparar.</p></fieldset>''')
 
     out.append(f'<div class="row"><label class="del"><input type="checkbox" name="{p}_delete" value="1"> '
                f'Ta bort den här sökningen när jag sparar</label></div></div>')
     return "".join(out)
+
+
+PRIO_LEVELS = [(0, "Normal"), (1, "1 – högst"), (2, "2 – hög"), (3, "3 – lite högre")]
+
+
+def relevant_areas(query, places):
+    """Return the municipalities (and chosen districts) a query covers."""
+    by_muni = places["by_muni"]
+    m_mode, m_names = list_mode(query, "municipalities")
+    d_mode, d_names = list_mode(query, "districts")
+    if m_mode == "include":
+        munis = list(m_names)
+    elif m_mode == "exclude":
+        munis = [m for m in by_muni if m not in m_names]
+    else:
+        munis = list(by_muni)
+    districts = []
+    if d_mode == "include":
+        # Only the municipalities the chosen districts are in.
+        chosen_munis = [n for n in d_names if n in by_muni]
+        districts = [n for n in d_names if n not in by_muni]
+        in_munis = {m for m, ds in by_muni.items() if any(d in ds for d in districts)}
+        munis = [m for m in munis if m in chosen_munis or m in in_munis]
+    return munis + [d for d in districts if d not in munis]
 
 
 def render(raw, places, env_queue_start=None):
@@ -297,12 +344,14 @@ def new_query(raw):
     return {"id": n, "name": "Ny sökning", "notify": "instant"}
 
 
-def parse(form, base):
+def parse(form, base, places=None):
     """Build a raw config dict from the posted form.
 
     base is the saved config; keys the form does not handle are kept.
-    Returns (raw, errors).
+    places (as for render) lets a whole municipality replace its
+    districts. Returns (raw, errors).
     """
+    by_muni = (places or {}).get("by_muni", {})
     raw = copy.deepcopy(base)
     errors = []
 
@@ -352,6 +401,9 @@ def parse(form, base):
             if kind == "districts":
                 values += [d for d in _names(_first(form, f"{p}_districts_extra"))
                            if d not in values]
+                # A whole municipality covers its districts.
+                covered = {d for m in values if m in by_muni for d in by_muni[m]}
+                values = [v for v in values if v in by_muni or v not in covered]
             mode = _first(form, f"{p}_{kind}_mode") or "all"
             query.pop(f"include_{kind}", None)
             query.pop(f"exclude_{kind}", None)
@@ -382,13 +434,12 @@ def parse(form, base):
         _set(query, "max_travel_minutes",
              _number(form, f"{p}_max_travel_minutes", f"{label}, restid", errors, int))
 
-        tiers = []
-        n = 0
-        while f"{p}_tier{n}" in form:
-            names = _names(_first(form, f"{p}_tier{n}"))
-            if names:
-                tiers.append(names)
-            n += 1
+        levels = {}
+        for value in form.get(f"{p}_prio", []):
+            level, _, name = value.partition(":")
+            if level.isdigit() and name:
+                levels.setdefault(int(level), []).append(name)
+        tiers = [levels.get(n, []) for n in range(1, max(levels, default=0) + 1)]
         _set(query, "area_tiers", tiers or None)
         queries.append(query)
 
