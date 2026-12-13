@@ -28,7 +28,8 @@ listing.
 - Include or exclude specific municipalities, districts, and apartment types.
 - Includes grouped new-build listings, which only have rent/size ranges.
 - Tracks seen listings per query in `seen_*.json` files (plus
-  `pending_*.json`, `digest_state.json` and `destination.json`); a re-advertised
+  `pending_*.json`, `digest_state.json`, `destination.json` and
+  `travel_cache.json`); a re-advertised
   apartment triggers a new notification.
 - Queue-time filter: only listings you have a realistic chance of getting,
   from the queue-time history of similar apartments and the current top
@@ -322,10 +323,12 @@ queue right now.
 - Flags that must all be set, e.g. `["Balkong", "Hiss"]`. Any type name
   listed below can be used.
 
-**`destination`** (global) and **`max_distance_km`** (per query)
+**`destination`** (global), **`max_distance_km`** and
+**`max_travel_minutes`** (per query)
 
 ```json
-"destination": {"name": "Jobbet", "address": "Sveavägen 44, Stockholm"}
+"destination": {"name": "Jobbet", "address": "Sveavägen 44, Stockholm",
+                "arrive_by": "08:30"}
 ```
 
 - Every listing in the email gets a map link and a public-transport
@@ -333,6 +336,13 @@ queue right now.
   plus the straight-line distance.
 - `max_distance_km` drops listings farther away than this, as the crow
   flies.
+- `max_travel_minutes` drops listings with a longer public-transport trip
+  (door to door, walking included) arriving by `arrive_by` (default 08:30)
+  on the next weekday. Travel times come from SL's journey planner
+  (`journeyplanner.integration.sl.se`, no API key needed), are only looked
+  up for new matching listings, and are cached per position for 60 days in
+  `travel_cache.json`. Listings without a trip pass. Emails show the travel
+  time for up to 40 listings.
 - The address is looked up once with OpenStreetMap and cached in
   `destination.json`. You can give `lat` and `lon` instead.
 

@@ -36,7 +36,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          for f in seen_*.json pending_*.json digest_state.json destination.json; do
+          for f in seen_*.json pending_*.json digest_state.json destination.json travel_cache.json; do
             if [ -e "$f" ]; then git add "$f"; fi
           done
           if ! git diff --quiet --cached; then

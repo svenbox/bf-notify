@@ -40,6 +40,11 @@ import requests
 LISTINGS_URL = "https://bostad.stockholm.se/AllaAnnonser"
 BASE_URL = "https://bostad.stockholm.se"
 GEOCODE_URL = "https://nominatim.openstreetmap.org/search"
+# SL's journey planner (keyless). Covers Stockholm County and trips from
+# just outside it.
+SL_TRIPS_URL = "https://journeyplanner.integration.sl.se/v2/trips"
+# Keep computed travel times this many days.
+TRAVEL_CACHE_DAYS = 60
 USER_AGENT = "bf-notify (+https://github.com/sonofjon/bf-notify)"
 
 # Paths default to the directory of this script, so the watcher works the
@@ -151,6 +156,10 @@ def load_config():
         ):
             fail("destination needs an address or lat and lon")
         destination.setdefault("name", destination.get("address", "destination"))
+        arrive_by = str(destination.get("arrive_by", "08:30"))
+        if not re.fullmatch(r"\d{1,2}:\d{2}", arrive_by):
+            fail("destination.arrive_by must be a time like 08:30")
+        destination["arrive_by"] = arrive_by
 
     ids = []
     for query in queries:
@@ -205,8 +214,9 @@ def load_config():
                 f"BF_QUEUE_START environment variable) must be set"
             )
 
-        if query.get("max_distance_km") is not None and destination is None:
-            fail(f"{label} uses max_distance_km, so destination must be set")
+        for name in ("max_distance_km", "max_travel_minutes"):
+            if query.get(name) is not None and destination is None:
+                fail(f"{label} uses {name}, so destination must be set")
 
         tiers = query.get("area_tiers") or []
         if not all(isinstance(t, list) for t in tiers):
@@ -422,6 +432,80 @@ def resolve_destination(config):
     destination["lat"], destination["lon"] = cache["lat"], cache["lon"]
 
 
+def next_weekday(today=None):
+    """Return the next Monday-Friday after today."""
+    day = (today or date.today()) + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
+
+
+def fetch_travel_minutes(lat, lon, destination):
+    """Ask SL's journey planner for the shortest public-transport trip.
+
+    Plans a trip arriving by destination.arrive_by on the next weekday and
+    returns the shortest door-to-door duration in minutes (walking
+    included), or None if no trip was found.
+    """
+    hour, minute = destination["arrive_by"].split(":")
+
+    def coord(la, lo):
+        return f"{lo:.6f}:{la:.6f}:WGS84[dd.ddddd]"
+
+    params = {
+        "type_origin": "coord",
+        "name_origin": coord(lat, lon),
+        "type_destination": "coord",
+        "name_destination": coord(destination["lat"], destination["lon"]),
+        "calc_number_of_trips": 3,
+        "itd_date": next_weekday().strftime("%Y%m%d"),
+        "itd_time": f"{int(hour):02d}{minute}",
+        "itd_trip_date_time_dep_arr": "arr",
+    }
+    try:
+        r = session.get(SL_TRIPS_URL, params=params, timeout=30)
+        r.raise_for_status()
+        journeys = r.json().get("journeys") or []
+    except (requests.RequestException, ValueError) as e:
+        print(f"  Travel time lookup failed: {e}", file=sys.stderr)
+        return None
+    finally:
+        time.sleep(DETAIL_PAUSE)
+    durations = [j["tripDuration"] for j in journeys if j.get("tripDuration")]
+    return round(min(durations) / 60) if durations else None
+
+
+def travel_minutes(apt, config):
+    """Return the public-transport travel time to the destination.
+
+    Cached per position and destination in travel_cache.json.
+    """
+    destination = config.get("destination")
+    lat, lon = apt.get("KoordinatLatitud"), apt.get("KoordinatLongitud")
+    if destination is None or lat is None or lon is None:
+        return None
+    cache = config.setdefault("_travel_cache", read_json("travel_cache.json", {}))
+    key = (f"{lat:.5f},{lon:.5f}>{destination['lat']:.5f},"
+           f"{destination['lon']:.5f}@{destination['arrive_by']}")
+    cutoff = (date.today() - timedelta(days=TRAVEL_CACHE_DAYS)).isoformat()
+    hit = cache.get(key)
+    if hit is None or hit["date"] < cutoff:
+        hit = {"minutes": fetch_travel_minutes(lat, lon, destination),
+               "date": date.today().isoformat()}
+        cache[key] = hit
+        config["_travel_cache_dirty"] = True
+    return hit["minutes"]
+
+
+def save_travel_cache(config):
+    """Write the travel-time cache if it changed, dropping old entries."""
+    if not config.get("_travel_cache_dirty"):
+        return
+    cutoff = (date.today() - timedelta(days=TRAVEL_CACHE_DAYS)).isoformat()
+    cache = {k: v for k, v in config["_travel_cache"].items() if v["date"] >= cutoff}
+    write_json("travel_cache.json", cache)
+
+
 def fetch_queue_dates(apt):
     """Return the queue start dates of the current top applicants.
 
@@ -527,6 +611,18 @@ def matches_query(apt, query, skip_incomplete, config=None):
                 return False
 
     return True
+
+
+def passes_travel(apt, query, config):
+    """Check the public-transport travel time against max_travel_minutes.
+
+    Listings whose travel time cannot be found pass.
+    """
+    limit = query.get("max_travel_minutes")
+    if limit is None:
+        return True
+    minutes = travel_minutes(apt, config)
+    return minutes is None or minutes <= limit
 
 
 def passes_queue_top(apt, query, config):
@@ -639,10 +735,15 @@ def format_apartment(apt, query, config, live=False):
     lat, lon = apt.get("KoordinatLatitud"), apt.get("KoordinatLongitud")
     if km is not None:
         dest = config["destination"]
+        minutes = travel_minutes(apt, config) if live else None
+        travel = (f"{minutes} min kollektivt (framme {dest['arrive_by']} en vardag), "
+                  if minutes is not None else "")
         target = quote_plus(dest.get("address") or f"{dest['lat']},{dest['lon']}")
         lines.append(
-            f"  {_num(round(km, 1))} km fågelvägen till {dest['name']}, restid: "
-            f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}"
+            f"  Till {dest['name']}: {travel}{_num(round(km, 1))} km fågelvägen"
+        )
+        lines.append(
+            f"  Resväg: https://www.google.com/maps/dir/?api=1&origin={lat},{lon}"
             f"&destination={target}&travelmode=transit"
         )
     if lat is not None and lon is not None:
@@ -742,6 +843,9 @@ def process_query(query, apartments, config, instant_keys):
     # not re-checked later, which keeps the number of requests small.
     if new_items and not first_run_silent and query.get("queue_top"):
         new_items = [a for a in new_items if passes_queue_top(a, query, config)]
+    # Likewise for the travel time: one planner request per position.
+    if new_items and not first_run_silent and query.get("max_travel_minutes"):
+        new_items = [a for a in new_items if passes_travel(a, query, config)]
 
     # Forget listings that have been gone from the feed for a long time.
     cutoff = (date.today() - timedelta(days=SEEN_RETENTION_DAYS)).isoformat()
@@ -852,6 +956,7 @@ def run_once():
             print("  Weekly digest failed:", file=sys.stderr)
             traceback.print_exc()
 
+    save_travel_cache(config)
     print("Done")
     return ok
 
