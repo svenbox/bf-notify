@@ -278,6 +278,19 @@ def status_page(session, note="", ok=True):
         to = core.recipients(core.load_config())
     except core.ConfigError:
         to = core.recipients()
+    try:
+        enabled = core.load_config()["internal_queue"]["enabled"]
+    except core.ConfigError:
+        enabled = False
+    login = core.load_login()
+    if not enabled:
+        internal_text = "av"
+    elif not login.get("cookies"):
+        internal_text = "på, men ingen inloggning sparad"
+    else:
+        internal_text = "på – inloggning " + admin_form.LOGIN_TEXT.get(login.get("status"), "sparad")
+        if st.get("internal_listings") is not None and login.get("status") == "ok":
+            internal_text += f", {st['internal_listings']} internannons(er) senast"
     smtp = ("utskick inställt" if os.environ.get("SMTP_SERVER") else "utskick saknas (SMTP)")
     smtp += " – till " + (", ".join(to) if to else "ingen mottagare!")
     pending = 0
@@ -295,6 +308,7 @@ def status_page(session, note="", ok=True):
 <tr><th>Sammanfattningar</th><td>{esc(digest_text)}; {pending} annons(er) väntar</td></tr>
 <tr><th>Din kötid</th><td>{esc(queue)}</td></tr>
 <tr><th>E-post</th><td>{smtp}</td></tr>
+<tr><th>Internbyteskön</th><td>{esc(internal_text)}</td></tr>
 </table>
 <p><form method="post" action="/run" style="display:inline">{hidden(session)}
 <button>Kör nu</button></form>
@@ -386,7 +400,8 @@ def config_page(session, raw=None, note="", ok=True, preview_html="", place_data
         raw = read_raw()
     form = admin_form.render(raw, place_data or places(), os.environ.get("BF_QUEUE_START"),
                              os.environ.get("EMAIL_TO"),
-                             float(os.environ.get("BF_NOTIFY_INTERVAL_MINUTES") or 0))
+                             float(os.environ.get("BF_NOTIFY_INTERVAL_MINUTES") or 0),
+                             core.load_login())
     buttons = f"""<div class="card" style="position:sticky;bottom:0;z-index:1">
 <button name="action" value="preview" class="alt" formaction="/config#preview">Förhandsgranska</button>
 <button name="action" value="add" class="alt">+ Lägg till sökning</button>
@@ -679,6 +694,21 @@ class Handler(BaseHTTPRequestHandler):
                 session, raw, "Inställningarna är giltiga (inte sparade än). "
                 "Träffarna visas längst ner.", True, html_, place_data))
             return
+        # The login is kept apart from config.json (it is a secret).
+        cookie = first(form, "login_cookie")
+        try:
+            if cookie:
+                core.save_login(cookie)
+                print("admin: Mina sidor login saved")
+            elif form.get("forget_login"):
+                core.clear_login()
+                print("admin: Mina sidor login removed")
+        except core.ConfigError as e:
+            self.send_html(config_page(session, raw, f"Fel: {e}", False,
+                                       place_data=place_data), 400)
+            return
+        with _lock:
+            _feed["data"] = None
         self.save(text, action, "/config")
 
     def save(self, text, action, back):

@@ -58,6 +58,7 @@ STATE_DIR = Path(os.environ.get("BF_NOTIFY_STATE_DIR", SCRIPT_DIR))
 # common ones (e.g. only "Hyresradhus").
 KNOWN_TYPES = {
     "Vanlig",
+    "Internko",
     "Student",
     "Studentlagenhet",
     "Studentkorridor",
@@ -126,6 +127,8 @@ STATUS = {
     "listings": None,     # number of listings in the feed
     "queries": {},        # query id -> one-line summary
     "next_run": None,     # when the loop runs next
+    "login": None,        # Mina sidor login: inloggad, utgången, saknas
+    "internal_listings": None,  # internal exchange listings seen when logged in
 }
 
 
@@ -179,6 +182,13 @@ def load_config(raw=None):
         "weekday": WEEKDAYS.index(weekday),
         "hour": int(digest.get("hour", 17)),
     }
+    internal = config.get("internal_queue") or {}
+    start = internal.get("queue_start")
+    config["internal_queue"] = {
+        "enabled": bool(internal.get("enabled")),
+        "queue_start": parse_date(start, "internal_queue.queue_start") if start else None,
+    }
+
     daily = config.get("daily") or {}
     config["daily"] = {"hour": int(daily.get("hour", 18))}
 
@@ -419,9 +429,21 @@ def apartment_ranges(apt):
     }
 
 
-def queue_years(config, on=None):
+def queue_start_for(config, apt=None):
+    """Return the queue start date that applies to a listing.
+
+    Listings in the internal exchange queue (Internko) count from
+    internal_queue.queue_start when it is set.
+    """
+    internal = (config.get("internal_queue") or {}).get("queue_start")
+    if apt is not None and apt.get("Internko") and internal:
+        return internal
+    return config["queue_start"]
+
+
+def queue_years(config, on=None, apt=None):
     """Return your queue time in years, or None if queue_start is unset."""
-    start = config["queue_start"]
+    start = queue_start_for(config, apt)
     if start is None:
         return None
     return ((on or date.today()) - start).days / 365.25
@@ -561,7 +583,9 @@ def fetch_queue_dates(apt):
     dates, or None if the page could not be read.
     """
     try:
-        r = session.get(f"{BASE_URL}{apt['Url']}", timeout=30)
+        headers = login_headers() if apt.get("Internko") else {}
+        r = session.get(f"{BASE_URL}{apt['Url']}", timeout=30, headers=headers)
+        remember_cookies(r)
         r.raise_for_status()
     except requests.RequestException as e:
         print(f"  Could not read {apt['Url']}: {e}", file=sys.stderr)
@@ -589,9 +613,10 @@ def queue_position(apt, config):
     if "_queue_dates" not in apt:
         apt["_queue_dates"] = fetch_queue_dates(apt)
     dates = apt["_queue_dates"]
-    if dates is None or config["queue_start"] is None:
+    start = queue_start_for(config, apt)
+    if dates is None or start is None:
         return None
-    ahead = sum(1 for d in dates if d < config["queue_start"])
+    ahead = sum(1 for d in dates if d < start)
     return ahead + 1, len(dates)
 
 
@@ -649,7 +674,7 @@ def matches_query(apt, query, skip_incomplete, config=None):
         if history:
             q1, q3 = queue_history(apt)
             limit = q1 if history == "q1" else q3
-            if limit is not None and queue_years(config) < limit:
+            if limit is not None and queue_years(config, apt=apt) < limit:
                 return False
 
         max_km = query.get("max_distance_km")
@@ -697,9 +722,8 @@ def tier_of(apt, query):
 
 def rank(apartments, query, config):
     """Sort listings: area tier, then queue margin, then rent."""
-    years = queue_years(config)
-
     def key(apt):
+        years = queue_years(config, apt=apt)
         q1, _ = queue_history(apt)
         margin = -(years - q1) if years is not None and q1 is not None else 0
         rent = apartment_ranges(apt)["rent"][0]
@@ -771,7 +795,7 @@ def describe_apartment(apt, query, config, live=False):
     facts += [name for flag, name in (("Balkong", "balkong"), ("Hiss", "hiss"))
               if apt.get(flag)]
     facts += [name for flag, name in (
-        ("Nyproduktion", "nyproduktion"), ("Korttid", "korttid"),
+        ("Internko", "internbyteskön"), ("Nyproduktion", "nyproduktion"), ("Korttid", "korttid"),
         ("BostadSnabbt", "bostad snabbt"), ("BehallerKotid", "behåller kötid"),
         ("Ungdom", "ungdom"), ("Student", "student"), ("Senior", "senior"),
     ) if apt.get(flag)]
@@ -781,7 +805,7 @@ def describe_apartment(apt, query, config, live=False):
     info["facts"] = facts
 
     # Queue: where similar apartments went last year, and your chance.
-    years = queue_years(config)
+    years = queue_years(config, apt=apt)
     q1, q3 = queue_history(apt)
     info["queue"] = info["chance"] = None
     if q1 is not None:
@@ -989,14 +1013,158 @@ def send_email(query, apartments, config):
 # Running
 # ---------------------------------------------------------------------------
 
-def fetch_apartments():
-    """Fetch all current listings."""
-    r = session.get(LISTINGS_URL, timeout=30)
+def fetch_apartments(config=None):
+    """Fetch all current listings.
+
+    With the internal exchange queue enabled and a working login to Mina
+    sidor, the list is fetched logged in, which adds the internal listings
+    (Internko). Otherwise, or if the login has expired, the public list.
+    """
+    if config is None:
+        try:
+            config = load_config()
+        except ConfigError:
+            config = {}
+    headers = {}
+    STATUS["login"] = STATUS["internal_listings"] = None
+    if (config.get("internal_queue") or {}).get("enabled") and check_login(config):
+        headers = login_headers()
+    r = session.get(LISTINGS_URL, timeout=30, headers=headers)
     r.raise_for_status()
+    remember_cookies(r)
     apartments = r.json()
     if not isinstance(apartments, list):
         raise ValueError(f"Unexpected response from {LISTINGS_URL}")
+    if headers:
+        internal = sum(1 for a in apartments if a.get("Internko"))
+        STATUS["internal_listings"] = internal
+        print(f"  Logged in to Mina sidor: {internal} internal exchange listing(s)")
     return apartments
+
+
+# ---------------------------------------------------------------------------
+# Login to Mina sidor (for the internal exchange queue)
+# ---------------------------------------------------------------------------
+
+LOGIN_FILE = "mina_sidor.json"
+LOGIN_CHECK_URL = f"{BASE_URL}/minasidor/"
+_LOGIN_LOCK = threading.Lock()
+
+
+def _cookie_dict(text):
+    """Parse a Cookie header value ("a=1; b=2") into a dict."""
+    text = (text or "").strip()
+    if text.lower().startswith("cookie:"):
+        text = text[7:]
+    cookies = {}
+    for part in text.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            cookies[name.strip()] = value.strip()
+    return cookies
+
+
+def load_login():
+    """Return the stored login state (never logged or shown)."""
+    return read_json(LOGIN_FILE, {})
+
+
+def save_login(cookie_text):
+    """Store a pasted Cookie header from a logged-in browser."""
+    cookies = _cookie_dict(cookie_text)
+    if not cookies:
+        fail("Hittade ingen cookie i det du klistrade in (väntade mig namn=värde; namn=värde).")
+    with _LOGIN_LOCK:
+        write_json(LOGIN_FILE, {"cookies": cookies, "saved": datetime.now().isoformat(
+            timespec="minutes"), "status": "unknown"})
+    try:
+        os.chmod(STATE_DIR / LOGIN_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def clear_login():
+    """Forget the stored login."""
+    with _LOGIN_LOCK:
+        try:
+            (STATE_DIR / LOGIN_FILE).unlink()
+        except FileNotFoundError:
+            pass
+
+
+def login_headers():
+    """Return a Cookie header for the stored login, or {}."""
+    cookies = load_login().get("cookies") or {}
+    if not cookies:
+        return {}
+    return {"Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items())}
+
+
+def remember_cookies(response):
+    """Keep cookies the site renews, so the login can stay alive.
+
+    The shared session's own cookie jar is cleared, so a login never leaks
+    into requests that should be anonymous.
+    """
+    session.cookies.clear()
+    # Only a successful logged-in answer renews the login; a redirect to
+    # the login page sets cookies for a new sign-in that are of no use.
+    if (response.status_code != 200 or not response.cookies
+            or not response.request.headers.get("Cookie")):
+        return
+    with _LOGIN_LOCK:
+        state = load_login()
+        if not state.get("cookies"):
+            return
+        state["cookies"].update({c.name: c.value for c in response.cookies})
+        write_json(LOGIN_FILE, state)
+
+
+def check_login(config):
+    """Check whether the stored login still works; warn once when it expires."""
+    state = load_login()
+    if not state.get("cookies"):
+        STATUS["login"] = "saknas"
+        return False
+    try:
+        r = session.get(LOGIN_CHECK_URL, headers=login_headers(), timeout=30,
+                        allow_redirects=False)
+    except requests.RequestException as e:
+        print(f"  Could not check the Mina sidor login: {e}", file=sys.stderr)
+        STATUS["login"] = "kunde inte kontrolleras"
+        return False
+    ok = r.status_code == 200
+    remember_cookies(r)
+    with _LOGIN_LOCK:
+        state = load_login()
+        if not state.get("cookies"):
+            return False
+        now = datetime.now().isoformat(timespec="minutes")
+        state["checked"] = now
+        if ok:
+            state.update(status="ok", last_ok=now, warned=False)
+        else:
+            state["status"] = "expired"
+        warn = not ok and not state.get("warned")
+        if warn:
+            state["warned"] = True
+        write_json(LOGIN_FILE, state)
+    STATUS["login"] = "inloggad" if ok else "utgången"
+    if warn:
+        print("  The Mina sidor login has expired; using the public list")
+        public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+        where = f"{public}/config#internal" if public else "admin-sidan"
+        try:
+            send_mail(
+                "bf-notify: logga in på Mina sidor igen",
+                "Inloggningen till Mina sidor har gått ut, så bf-notify ser inte "
+                "längre annonserna i internbyteskön. Vanliga annonser bevakas som "
+                f"vanligt.\n\nLogga in igen och klistra in en ny cookie här: {where}\n",
+                recipients(config),
+            )
+        except Exception:
+            traceback.print_exc()
+    return ok
 
 
 def process_query(query, apartments, config, instant_keys):
@@ -1154,7 +1322,7 @@ def _run_once():
     resolve_destination(config)
 
     print(f"{datetime.now():%Y-%m-%d %H:%M} Fetching apartment data...")
-    apartments = fetch_apartments()
+    apartments = fetch_apartments(config)
     STATUS["listings"] = len(apartments)
     print(f"  {len(apartments)} listing(s)")
     warn_unknown_places(config, apartments)

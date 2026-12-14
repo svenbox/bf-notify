@@ -15,6 +15,7 @@ WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday",
 # Kinds of contract/listing, shown under "Typ av bostad".
 TYPE_LABELS = [
     ("Vanlig", "Vanlig hyresrätt"),
+    ("Internko", "Internbyteskön"),
     ("Korttid", "Korttidskontrakt"),
     ("BostadSnabbt", "Bostad snabbt"),
     ("Bostadssnabben", "Bostadssnabben"),
@@ -301,7 +302,44 @@ def relevant_areas(query, places):
     return munis + [d for d in districts if d not in munis]
 
 
-def render(raw, places, env_queue_start=None, env_email_to=None, interval=None):
+LOGIN_TEXT = {
+    "ok": "fungerar",
+    "expired": "har gått ut – klistra in en ny",
+    "unknown": "sparad, inte kontrollerad än (sker vid nästa körning)",
+}
+
+
+def internal_fieldset(raw, login):
+    """Return the settings for the internal exchange queue."""
+    internal = raw.get("internal_queue") or {}
+    if login.get("cookies"):
+        state = LOGIN_TEXT.get(login.get("status"), "sparad")
+        last = f", senast fungerande {esc(login['last_ok'].replace('T', ' '))}" if login.get("last_ok") else ""
+        login_line = (f'<p>Inloggning: <b>{esc(state)}</b> (sparad {esc(str(login.get("saved", "")).replace("T", " "))}{last}).</p>'
+                      + chk("forget_login", "1", False, "Glöm den sparade inloggningen när jag sparar"))
+    else:
+        login_line = '<p>Inloggning: <b>ingen sparad</b>.</p>'
+    return f'''<fieldset id="internal"><legend>Internbyteskön</legend>
+{chk("internal_enabled", "1", internal.get("enabled", False), "Bevaka även internbyteskön (kräver inloggning, se nedan)")}
+<div class="row"><label>Din kötid i internbyteskön från <input type="date" name="internal_queue_start" value="{esc(internal.get("queue_start") or "")}"></label></div>
+<p class="hint">Internbyteskön är för dig som redan hyr av Svenska Bostäder, Familjebostäder, Stockholmshem,
+Stadsholmen eller Micasa. Annonserna syns bara för inloggade, så bf-notify behöver en inloggning från dig.
+Kötiden står på Mina sidor ("Interna byteskön sedan") och används för chansen på internannonser.</p>
+{login_line}
+<div class="row"><label>Ny inloggning (cookie) <input type="password" class="wide" name="login_cookie" autocomplete="off" placeholder="klistra in här"></label></div>
+<details><summary>Så hämtar du cookien (på datorn)</summary><ol class="hint">
+<li>Logga in på bostad.stockholm.se med BankID i Chrome, Edge, Firefox eller Safari.</li>
+<li>Öppna utvecklarverktygen (Cmd+Alt+I på Mac, F12 på Windows) och välj fliken <b>Nätverk</b>/<b>Network</b>.</li>
+<li>Ladda om sidan och klicka på första raden (bostad.stockholm.se).</li>
+<li>Under <b>Request Headers</b>: kopiera hela värdet efter <b>Cookie:</b> och klistra in här. Spara.</li>
+</ol></details>
+<p class="hint">Inloggningen ger tillgång till dina Mina sidor. Den sparas bara på servern, visas aldrig och används bara
+för att läsa annonslistan. Den förnyas när bf-notify kollar varje timme; går den ändå ut får du ett mejl och
+bevakningen fortsätter med de vanliga annonserna. Bocka ur rutan ovan för att stänga av utan att glömma inloggningen.</p>
+</fieldset>'''
+
+
+def render(raw, places, env_queue_start=None, env_email_to=None, interval=None, login=None):
     """Return the form (without the <form> tag) for a raw config dict."""
     dest = raw.get("destination") or {}
     digest = raw.get("digest") or {}
@@ -364,6 +402,7 @@ från nästa kontroll; "Spara och kör nu" kör direkt.</li>
 <p class="hint">Gäller sökningar där du valt daglig eller veckovis sammanfattning. Skickas vid första kontrollen
 efter klockslaget, och bara om det finns något nytt.</p>
 </fieldset>
+{internal_fieldset(raw, login or {})}
 <fieldset><legend>Övrigt</legend>
 {chk("skip_incomplete", "1", raw.get("skip_incomplete", True), "Hoppa över annonser som saknar hyra, yta eller rum")}
 {chk("notify_existing_on_first_run", "1", raw.get("notify_existing_on_first_run", False), "Mejla även befintliga annonser när en ny sökning körs första gången")}
@@ -457,6 +496,11 @@ def parse(form, base, places=None):
         raw["email_to"] = email_to
     else:
         raw.pop("email_to", None)
+    internal = {"enabled": bool(form.get("internal_enabled"))}
+    start = _first(form, "internal_queue_start")
+    if start:
+        internal["queue_start"] = start
+    raw["internal_queue"] = internal
     raw["skip_incomplete"] = bool(form.get("skip_incomplete"))
     raw["notify_existing_on_first_run"] = bool(form.get("notify_existing_on_first_run"))
 

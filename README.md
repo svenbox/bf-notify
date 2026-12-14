@@ -157,6 +157,24 @@ listing and a map. With `PUBLIC_URL` set (and the admin page
 running) the plain-text links are shortened to `PUBLIC_URL/l/<code>`;
 codes are kept in `links.json` for 90 days after their last use.
 
+### Internal exchange queue (internbyteskön)
+
+Tenants of Stockholm's municipal housing companies can also watch the
+internal exchange queue. Its listings are only in the feed when logged in,
+so paste the `Cookie` header of a logged-in browser session on the admin
+page (Inställningar → Internbyteskön) and tick the box. The login is
+stored in `mina_sidor.json` in the state directory (mode 600, never shown
+or logged), checked against `/minasidor/` before each run and renewed with
+the cookies the site sends back. When it expires you get one email and
+the public list is used until a new login is pasted. Settings:
+
+```json
+"internal_queue": {"enabled": true, "queue_start": "2025-03-16"}
+```
+
+`queue_start` here is your internal queue date; it is used for the chance
+shown on internal listings (`Internko`, also usable as a type filter).
+
 ### Admin page
 
 Set `ADMIN_PASSWORD` (at least 12 characters) in `.env` to start a small
