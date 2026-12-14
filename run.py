@@ -34,7 +34,6 @@ import traceback
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
-from urllib.parse import quote_plus
 
 import requests
 
@@ -814,9 +813,6 @@ def describe_apartment(apt, query, config, live=False):
         parts = ([f"{minutes} min kollektivt"] if minutes is not None else [])
         parts.append(f"{_num(round(km, 1))} km fågelväg")
         info["travel"] = f"Till {dest['name']}: " + ", ".join(parts)
-        target = quote_plus(dest.get("address") or f"{dest['lat']},{dest['lon']}")
-        links.append(("Resväg", f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}"
-                                f"&destination={target}&travelmode=transit"))
     if lat is not None and lon is not None:
         links.append(("Karta", f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"))
     info["links"] = links

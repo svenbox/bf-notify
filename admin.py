@@ -127,8 +127,8 @@ def csrf_token(session):
 # ---------------------------------------------------------------------------
 
 STYLE = """
-body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f5f5f2;color:#222}
-header{background:#1d3b53;color:#fff;padding:.7em 1.2em;display:flex;gap:1.2em;align-items:center}
+body{font:15px/1.45 system-ui,sans-serif;margin:0;background:#f5f5f2;color:#222;overflow-wrap:anywhere}
+header{background:#1d3b53;color:#fff;padding:.7em 1.2em;display:flex;flex-wrap:wrap;gap:.4em 1.2em;align-items:center}
 header a{color:#fff;text-decoration:none}header a.on{text-decoration:underline}
 header form{margin-left:auto}
 main{max-width:1100px;margin:1.2em auto;padding:0 1.2em}
@@ -143,7 +143,16 @@ button.alt{background:#fff;color:#1d3b53}
 .msg{padding:.6em .9em;border-radius:4px;margin-bottom:1em}
 .msg.ok{background:#e7f6ea}.msg.bad{background:#fdecea}
 .cols{columns:3 16em;font-size:13px}
-input[type=password]{font:inherit;padding:.35em;width:16em}
+input[type=password]{font:inherit;padding:.35em;width:16em;max-width:100%}
+.scroll{overflow-x:auto}
+@media (max-width:600px){
+ main{padding:0 .5em;margin-top:.6em}
+ .card{padding:.7em .7em}
+ header{padding:.6em .7em}
+ td,th{padding-right:.5em}
+ .sticky-note{display:none}
+ button{padding:.45em .7em}
+}
 """
 
 
@@ -291,8 +300,8 @@ def status_page(session, note="", ok=True):
 <button>Kör nu</button></form>
 <form method="post" action="/testmail" style="display:inline">{hidden(session)}
 <button class="alt">Skicka testmejl</button></form></p></div>
-<div class="card"><h2>Senaste körningen per sökning</h2><table>{rows}</table></div>
-<div class="card"><h2>Sökningar</h2><table>{queries}</table></div>"""
+<div class="card scroll"><h2>Senaste körningen per sökning</h2><table>{rows}</table></div>
+<div class="card scroll"><h2>Sökningar</h2><table>{queries}</table></div>"""
     return page("Status", body, session, "/")
 
 
@@ -383,7 +392,7 @@ def config_page(session, raw=None, note="", ok=True, preview_html="", place_data
 <button name="action" value="add" class="alt">+ Lägg till sökning</button>
 <button name="action" value="save">Spara</button>
 <button name="action" value="save_run">Spara och kör nu</button>
-<span class="muted">&nbsp;Ändringar gäller från nästa körning.</span></div>"""
+<span class="muted sticky-note">&nbsp;Ändringar gäller från nästa körning.</span></div>"""
     if preview_html:
         preview_html = f'<div id="preview"><h1>Förhandsgranskning</h1>{preview_html}</div>'
     body = f"""{message(note, ok)}

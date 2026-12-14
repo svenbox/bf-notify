@@ -48,7 +48,7 @@ RANGES = [
 
 STYLE = """
 .q{border-left:4px solid #1d3b53}
-fieldset{border:1px solid #e3e3df;border-radius:5px;margin:0 0 .8em;padding:.5em .9em .7em}
+fieldset{border:1px solid #e3e3df;border-radius:5px;margin:0 0 .8em;padding:.5em .9em .7em;min-width:0}
 legend{font-weight:600;padding:0 .3em}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(13em,1fr));gap:.1em .8em;margin:.3em 0}
 label.chk,label.whole{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -57,9 +57,20 @@ label.whole{font-weight:600;grid-column:1/-1}
 .prio label{display:flex;justify-content:space-between;gap:.5em;align-items:center}
 .modes label{margin-right:1.2em}
 .row{display:flex;flex-wrap:wrap;gap:.5em 1.5em;align-items:center;margin:.3em 0}
-.row label{white-space:nowrap}
-input[type=number]{width:6.5em}input[type=text],input[type=date],input[type=time],select{font:inherit;padding:.2em}
-input.wide{width:min(32em,100%)}
+.row label{display:flex;flex-wrap:wrap;align-items:center;gap:.25em .4em;min-width:0;max-width:100%}
+input[type=number]{width:6.5em}
+input[type=text],input[type=email],input[type=date],input[type=time],select{font:inherit;padding:.2em;max-width:100%;box-sizing:border-box}
+input.wide{flex:1 1 18em;width:18em;min-width:0}
+.row>input.wide{flex:0 1 24em}
+@media (max-width:600px){
+ fieldset{padding:.4em .6em .6em}
+ .row{gap:.4em .8em}
+ .row label{flex:1 1 100%}
+ input.wide,.row>input.wide{flex:1 1 100%;width:100%}
+ select{width:100%}
+ .prio{grid-template-columns:1fr}
+ .prio label{flex-wrap:nowrap}.prio select{width:auto}
+}
 details{margin:.15em 0}summary{cursor:pointer}
 .hint{color:#777;font-size:13px;margin:.2em 0}
 .n{color:#999;font-size:12px}

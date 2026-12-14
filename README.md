@@ -153,7 +153,7 @@ Emails are sent as HTML with a plain-text alternative. Each listing shows
 address, area, facts, your chance in the queue (from last year's
 allocations of similar apartments: good if your queue time beats the 75 %
 mark, some if it beats the 25 % mark), travel time and links to the
-listing, the route and a map. With `PUBLIC_URL` set (and the admin page
+listing and a map. With `PUBLIC_URL` set (and the admin page
 running) the plain-text links are shortened to `PUBLIC_URL/l/<code>`;
 codes are kept in `links.json` for 90 days after their last use.
 
