@@ -53,6 +53,82 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.environ.get("BF_NOTIFY_CONFIG", SCRIPT_DIR / "config.json"))
 STATE_DIR = Path(os.environ.get("BF_NOTIFY_STATE_DIR", SCRIPT_DIR))
 
+# ---------------------------------------------------------------------------
+# Users
+# ---------------------------------------------------------------------------
+# The main user (ADMIN_USER, default "admin") keeps config.json and the
+# state directory itself, so a single-user setup works as before. Other
+# users (added on the admin page, listed in users.json next to config.json)
+# get users/<name>/config.json and a state directory users/<name>/.
+
+MAIN_USER = (os.environ.get("ADMIN_USER") or "admin").strip().lower()
+USERS_FILE = CONFIG_PATH.parent / "users.json"
+USERNAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{1,31}")
+_CTX = threading.local()
+
+
+def current_user():
+    """Return the user whose settings and state are in use in this thread."""
+    return getattr(_CTX, "user", MAIN_USER)
+
+
+def config_path(user=None):
+    """Return the config.json path of a user (default: the current one)."""
+    user = user or current_user()
+    if user == MAIN_USER:
+        return CONFIG_PATH
+    return CONFIG_PATH.parent / "users" / user / "config.json"
+
+
+def state_dir(user=None):
+    """Return the state directory of a user (default: the current one)."""
+    user = user or current_user()
+    if user == MAIN_USER:
+        return STATE_DIR
+    return STATE_DIR / "users" / user
+
+
+class as_user:  # pylint: disable=invalid-name
+    """Context manager: use a user's settings and state in this thread."""
+
+    def __init__(self, user):
+        self.user, self.previous = user, None
+
+    def __enter__(self):
+        self.previous = getattr(_CTX, "user", None)
+        _CTX.user = self.user
+        return self
+
+    def __exit__(self, *exc):
+        if self.previous is None:
+            del _CTX.user
+        else:
+            _CTX.user = self.previous
+
+
+def read_users():
+    """Return users.json: {name: {"password": hash, "admin": bool}}."""
+    try:
+        with USERS_FILE.open(encoding="utf-8") as f:
+            users = json.load(f)
+        return users if isinstance(users, dict) else {}
+    except FileNotFoundError:
+        return {}
+
+
+def write_users(users):
+    """Write users.json atomically (mode 600: it holds password hashes)."""
+    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=USERS_FILE.parent, prefix="users.json", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(users, f, indent=1)
+    os.replace(tmp, USERS_FILE)
+
+
+def all_users():
+    """Return the main user followed by the added users."""
+    return [MAIN_USER] + sorted(u for u in read_users() if u != MAIN_USER)
+
 # Boolean flags in the listing data. A listing can have several of these
 # set at once (e.g. both "Vanlig" and "BostadSnabbt"), or none of the
 # common ones (e.g. only "Hyresradhus").
@@ -125,11 +201,19 @@ STATUS = {
     "ok": None,           # True, False, or None if it never finished
     "error": None,        # last error message, if any
     "listings": None,     # number of listings in the feed
-    "queries": {},        # query id -> one-line summary
     "next_run": None,     # when the loop runs next
-    "login": None,        # Mina sidor login: inloggad, utgången, saknas
-    "internal_listings": None,  # internal exchange listings seen when logged in
+    "users": {},          # user -> {"queries", "login", "internal_listings", "error"}
 }
+
+
+def user_status(user=None):
+    """Return the status entry of a user (created on first use)."""
+    return STATUS["users"].setdefault(user or current_user(), {
+        "queries": {},          # query id -> one-line summary
+        "login": None,          # Mina sidor login: inloggad, utgången, saknas
+        "internal_listings": None,
+        "error": None,
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -153,11 +237,11 @@ def load_config(raw=None):
     """
     try:
         if raw is None:
-            with CONFIG_PATH.open(encoding="utf-8") as f:
+            with config_path().open(encoding="utf-8") as f:
                 raw = f.read()
         config = json.loads(raw)
     except FileNotFoundError:
-        fail(f"{CONFIG_PATH} not found")
+        fail(f"{config_path()} not found")
     except json.JSONDecodeError as e:
         fail(f"Invalid JSON: {e}")
     if not isinstance(config, dict):
@@ -169,7 +253,9 @@ def load_config(raw=None):
 
     # Your queue start date. The environment variable wins, so it can be
     # kept out of a public repository.
-    queue_start = os.environ.get("BF_QUEUE_START") or config.get("queue_start")
+    # BF_QUEUE_START (from .env) belongs to the main user only.
+    env_start = os.environ.get("BF_QUEUE_START") if current_user() == MAIN_USER else None
+    queue_start = env_start or config.get("queue_start")
     config["queue_start"] = (
         parse_date(queue_start, "queue_start") if queue_start else None
     )
@@ -322,8 +408,8 @@ def _norm(value):
 # ---------------------------------------------------------------------------
 
 def state_path(name):
-    """Return the path of a state file."""
-    return STATE_DIR / name
+    """Return the path of a state file (a Path is used as it is)."""
+    return name if isinstance(name, Path) else state_dir() / name
 
 
 def read_json(name, default):
@@ -934,17 +1020,17 @@ def short_url(url):
     code = base64.urlsafe_b64encode(hashlib.sha256(url.encode()).digest())[:7].decode()
     today = date.today().isoformat()
     with _LINK_LOCK:
-        links = read_json("links.json", {})
+        links = read_json(STATE_DIR / "links.json", {})
         cutoff = (date.today() - timedelta(days=SHORT_LINK_DAYS)).isoformat()
         links = {k: v for k, v in links.items() if v[1] >= cutoff}
         links[code] = [url, today]
-        write_json("links.json", links)
+        write_json(STATE_DIR / "links.json", links)
     return f"{public}/l/{code}"
 
 
 def resolve_short(code):
     """Return the URL for a short-link code, or None."""
-    entry = read_json("links.json", {}).get(code)
+    entry = read_json(STATE_DIR / "links.json", {}).get(code)
     return entry[0] if entry else None
 
 
@@ -979,6 +1065,8 @@ def recipients(config=None):
     """
     if config and config.get("email_to"):
         return list(config["email_to"])
+    if current_user() != MAIN_USER:
+        return []
     return [a.strip() for a in os.environ.get("EMAIL_TO", "").split(",") if a.strip()]
 
 
@@ -1013,7 +1101,7 @@ def send_email(query, apartments, config):
 # Running
 # ---------------------------------------------------------------------------
 
-def fetch_apartments(config=None):
+def fetch_apartments(config=None, public=None):
     """Fetch all current listings.
 
     With the internal exchange queue enabled and a working login to Mina
@@ -1026,9 +1114,11 @@ def fetch_apartments(config=None):
         except ConfigError:
             config = {}
     headers = {}
-    STATUS["login"] = STATUS["internal_listings"] = None
+    user_status().update(login=None, internal_listings=None)
     if (config.get("internal_queue") or {}).get("enabled") and check_login(config):
         headers = login_headers()
+    elif public is not None:
+        return public
     r = session.get(LISTINGS_URL, timeout=30, headers=headers)
     r.raise_for_status()
     remember_cookies(r)
@@ -1037,7 +1127,7 @@ def fetch_apartments(config=None):
         raise ValueError(f"Unexpected response from {LISTINGS_URL}")
     if headers:
         internal = sum(1 for a in apartments if a.get("Internko"))
-        STATUS["internal_listings"] = internal
+        user_status()["internal_listings"] = internal
         print(f"  Logged in to Mina sidor: {internal} internal exchange listing(s)")
     return apartments
 
@@ -1078,7 +1168,7 @@ def save_login(cookie_text):
         write_json(LOGIN_FILE, {"cookies": cookies, "saved": datetime.now().isoformat(
             timespec="minutes"), "status": "unknown"})
     try:
-        os.chmod(STATE_DIR / LOGIN_FILE, 0o600)
+        os.chmod(state_path(LOGIN_FILE), 0o600)
     except OSError:
         pass
 
@@ -1087,7 +1177,7 @@ def clear_login():
     """Forget the stored login."""
     with _LOGIN_LOCK:
         try:
-            (STATE_DIR / LOGIN_FILE).unlink()
+            state_path(LOGIN_FILE).unlink()
         except FileNotFoundError:
             pass
 
@@ -1124,14 +1214,14 @@ def check_login(config):
     """Check whether the stored login still works; warn once when it expires."""
     state = load_login()
     if not state.get("cookies"):
-        STATUS["login"] = "saknas"
+        user_status()["login"] = "saknas"
         return False
     try:
         r = session.get(LOGIN_CHECK_URL, headers=login_headers(), timeout=30,
                         allow_redirects=False)
     except requests.RequestException as e:
         print(f"  Could not check the Mina sidor login: {e}", file=sys.stderr)
-        STATUS["login"] = "kunde inte kontrolleras"
+        user_status()["login"] = "kunde inte kontrolleras"
         return False
     ok = r.status_code == 200
     remember_cookies(r)
@@ -1149,7 +1239,7 @@ def check_login(config):
         if warn:
             state["warned"] = True
         write_json(LOGIN_FILE, state)
-    STATUS["login"] = "inloggad" if ok else "utgången"
+    user_status()["login"] = "inloggad" if ok else "utgången"
     if warn:
         print("  The Mina sidor login has expired; using the public list")
         public = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
@@ -1228,7 +1318,7 @@ def process_query(query, apartments, config, instant_keys):
     else:
         summary = "No new apartments"
     print(f"  {summary}")
-    STATUS["queries"][query_id] = summary
+    user_status()["queries"][query_id] = summary
 
     if query["notify"] == "instant" and not first_run_silent:
         instant_keys.update(listing_key(a) for a in new_items)
@@ -1300,8 +1390,7 @@ def run_once():
     lock) and records the outcome in STATUS.
     """
     with RUN_LOCK:
-        STATUS.update(started=datetime.now(), finished=None, ok=None,
-                      error=None, queries={})
+        STATUS.update(started=datetime.now(), finished=None, ok=None, error=None)
         try:
             ok = _run_once()
         except ConfigError as e:
@@ -1317,14 +1406,44 @@ def run_once():
 
 
 def _run_once():
-    """Run all queries once (see run_once)."""
-    config = load_config()
-    resolve_destination(config)
-
+    """Run every user's queries once (see run_once)."""
     print(f"{datetime.now():%Y-%m-%d %H:%M} Fetching apartment data...")
-    apartments = fetch_apartments(config)
-    STATUS["listings"] = len(apartments)
-    print(f"  {len(apartments)} listing(s)")
+    public = fetch_apartments({})
+    STATUS["listings"] = len(public)
+    print(f"  {len(public)} listing(s)")
+    users = all_users()
+    ok = True
+    for user in users:
+        with as_user(user):
+            status = user_status()
+            status.update(queries={}, error=None)
+            if user != MAIN_USER and not config_path().exists():
+                continue  # no settings saved yet
+            if len(users) > 1:
+                print(f"[{user}]")
+            try:
+                ok = _run_user(public) and ok
+            except ConfigError as e:
+                ok = False
+                status["error"] = str(e)
+                print(f"  Error: {e}", file=sys.stderr)
+            except Exception as e:
+                ok = False
+                status["error"] = f"{type(e).__name__}: {e}"
+                traceback.print_exc()
+    print("Done")
+    return ok
+
+
+def _run_user(public):
+    """Run the current user's queries against the listings."""
+    config = load_config()
+    if not recipients(config):
+        user_status()["error"] = "Ingen mottagare angiven (Inställningar → Mejlen skickas till)."
+        print("  Skipped: no email recipients")
+        return True
+    resolve_destination(config)
+    apartments = fetch_apartments(config, public)
     warn_unknown_places(config, apartments)
 
     ok = True
@@ -1351,7 +1470,6 @@ def _run_once():
                 traceback.print_exc()
 
     save_travel_cache(config)
-    print("Done")
     return ok
 
 

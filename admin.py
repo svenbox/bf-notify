@@ -1,12 +1,14 @@
 """Small password-protected admin page for bf-notify.
 
-Started by run.py in loop mode when ADMIN_PASSWORD is set. Shows the
-status and log, edits config.json (with a check and a preview of what
-each query matches right now), and can run the watcher or send a test
-email. Standard library only.
+Started by run.py in loop mode when ADMIN_PASSWORD is set. Each user
+logs in with a username and password and edits their own settings (with
+a check and a preview of what each query matches right now); the main
+user is an administrator who also manages users and sees the log.
+Standard library only.
 
 Environment:
-    ADMIN_PASSWORD   required, at least 12 characters
+    ADMIN_USER       the main user's name, default "admin"
+    ADMIN_PASSWORD   the main user's password, at least 12 characters
     ADMIN_PORT       default 8080
 """
 
@@ -17,6 +19,7 @@ import html
 import json
 import os
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -37,9 +40,10 @@ PREVIEW_LIMIT = 30
 
 core = None                 # the run module, set by start()
 LOG = collections.deque(maxlen=600)
-SESSIONS = {}               # token -> expiry (epoch seconds)
+SESSIONS = {}               # token -> {"expiry", "user", "admin", "version"}
 FAILS = collections.deque() # (time, ip) of failed logins
-_feed = {"time": 0, "data": None}
+MIN_PASSWORD = 10
+_feeds = {}                 # user -> {"time", "data"}
 _lock = threading.Lock()
 
 
@@ -84,36 +88,95 @@ def fmt_time(value):
 
 
 def feed():
-    """Return the current listings, cached for a few minutes."""
+    """Return the current user's listings, cached for a few minutes.
+
+    Per user, as a user with the internal queue sees more listings.
+    """
+    user = core.current_user()
     with _lock:
-        if _feed["data"] is None or time.time() - _feed["time"] > FEED_CACHE_SECONDS:
-            _feed["data"] = core.fetch_apartments()
-            _feed["time"] = time.time()
-        return _feed["data"]
+        cached = _feeds.get(user)
+        if cached is None or time.time() - cached["time"] > FEED_CACHE_SECONDS:
+            cached = _feeds[user] = {"data": core.fetch_apartments(), "time": time.time()}
+        return cached["data"]
+
+
+def forget_feed():
+    """Drop the current user's cached listings."""
+    with _lock:
+        _feeds.pop(core.current_user(), None)
 
 
 def read_config_text():
-    """Return config.json as text, or an empty skeleton."""
+    """Return the current user's config.json as text, or a starter."""
     try:
-        return core.CONFIG_PATH.read_text(encoding="utf-8")
+        return core.config_path().read_text(encoding="utf-8")
     except FileNotFoundError:
-        return '{\n  "queries": []\n}\n'
+        return json.dumps(STARTER, indent=2, ensure_ascii=False) + "\n"
+
+
+STARTER = {"queries": [{"id": 1, "name": "Min sökning", "notify": "daily"}]}
 
 
 def save_config_text(text):
-    """Write config.json atomically (the directory must be writable)."""
-    path = core.CONFIG_PATH
+    """Write the current user's config.json atomically."""
+    path = core.config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text if text.endswith("\n") else text + "\n", encoding="utf-8")
     os.replace(tmp, path)
 
 
-def check_password(given):
-    """Compare a password with ADMIN_PASSWORD in constant time."""
-    want = os.environ.get("ADMIN_PASSWORD", "")
-    a = hashlib.sha256(given.encode()).digest()
-    b = hashlib.sha256(want.encode()).digest()
-    return bool(want) and hmac.compare_digest(a, b)
+def hash_password(password):
+    """Return a salted scrypt hash for users.json."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def _verify_hash(password, stored):
+    """Check a password against a stored scrypt hash in constant time."""
+    try:
+        _, salt, digest = stored.split("$")
+        given = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1)
+        return hmac.compare_digest(given.hex(), digest)
+    except (ValueError, AttributeError):
+        return False
+
+
+def check_login(username, password):
+    """Return (user, is_admin) for valid credentials, else None.
+
+    The main user's password is ADMIN_PASSWORD; other users' are hashed
+    in users.json. A dummy hash keeps unknown names as slow as known ones.
+    """
+    username = (username or "").strip().lower()
+    if username == core.MAIN_USER:
+        want = os.environ.get("ADMIN_PASSWORD", "")
+        a = hashlib.sha256(password.encode()).digest()
+        b = hashlib.sha256(want.encode()).digest()
+        return (username, True) if want and hmac.compare_digest(a, b) else None
+    entry = core.read_users().get(username)
+    stored = entry["password"] if entry else _DUMMY_HASH
+    if _verify_hash(password, stored) and entry:
+        return username, bool(entry.get("admin"))
+    return None
+
+
+_DUMMY_HASH = "scrypt$" + "00" * 16 + "$" + "00" * 64
+
+
+def account_version(user):
+    """Return a value that changes when the account's password or role does.
+
+    Sessions remember it, so changing a password or deleting a user logs
+    out their other sessions.
+    """
+    if user == core.MAIN_USER:
+        return hashlib.sha256(os.environ.get("ADMIN_PASSWORD", "").encode()).hexdigest()[:16]
+    entry = core.read_users().get(user)
+    if not entry:
+        return None
+    return hashlib.sha256(f"{entry['password']}|{entry.get('admin')}".encode()).hexdigest()[:16]
 
 
 def csrf_token(session):
@@ -143,7 +206,10 @@ button.alt{background:#fff;color:#1d3b53}
 .msg{padding:.6em .9em;border-radius:4px;margin-bottom:1em}
 .msg.ok{background:#e7f6ea}.msg.bad{background:#fdecea}
 .cols{columns:3 16em;font-size:13px}
-input[type=password]{font:inherit;padding:.35em;width:16em;max-width:100%}
+input[type=password],input.field{font:inherit;padding:.35em;width:16em;max-width:100%;box-sizing:border-box}
+.who{opacity:.8;margin-right:.4em}
+.user{padding:.5em 0;border-top:1px solid #eee}
+.inline{display:flex;flex-wrap:wrap;gap:.3em;align-items:center;margin:.4em 0 0}
 .scroll{overflow-x:auto}
 @media (max-width:600px){
  main{padding:0 .5em;margin-top:.6em}
@@ -192,13 +258,17 @@ def page(title, body, session=None, active=""):
     """Wrap page content in the layout."""
     nav = ""
     if session:
-        links = [("/", "Status"), ("/config", "Inställningar"), ("/log", "Logg"),
-                 ("/config/json", "Avancerat")]
+        info = SESSIONS.get(session, {})
+        links = [("/", "Status"), ("/config", "Inställningar"), ("/config/json", "Avancerat"),
+                 ("/account", "Konto")]
+        if info.get("admin"):
+            links += [("/users", "Användare"), ("/log", "Logg")]
         nav = "".join(
             f'<a href="{u}" class="{"on" if u == active else ""}">{t}</a>'
             for u, t in links
         )
         nav += (f'<form method="post" action="/logout">{hidden(session)}'
+                f'<span class="who">{esc(info.get("user", ""))}</span> '
                 f'<button class="alt">Logga ut</button></form>')
     return f"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -224,7 +294,9 @@ def login_page(error=""):
     body = f"""<div class="card" style="max-width:22em;margin:3em auto">
 <h1>Logga in</h1>{message(error, False)}
 <form method="post" action="/login">
-<p><input type="password" name="password" autofocus autocomplete="current-password"></p>
+<p><label>Användarnamn<br><input class="field" type="text" name="username" autofocus
+autocomplete="username" autocapitalize="none" spellcheck="false"></label></p>
+<p><label>Lösenord<br><input type="password" name="password" autocomplete="current-password"></label></p>
 <p><button>Logga in</button></p></form></div>"""
     return page("Logga in", body)
 
@@ -246,10 +318,13 @@ def status_page(session, note="", ok=True):
     else:
         state = f'<span class="bad">Fel: {esc(st["error"] or "")}</span>'
 
+    ust = core.user_status()
     rows = "".join(
         f"<tr><td>{esc(q)}</td><td>{esc(s)}</td></tr>"
-        for q, s in st["queries"].items()
+        for q, s in ust["queries"].items()
     ) or '<tr><td class="muted">–</td></tr>'
+    if ust.get("error"):
+        rows = f'<tr><td colspan="2" class="bad">{esc(ust["error"])}</td></tr>' + rows
 
     try:
         config = core.load_config()
@@ -289,12 +364,12 @@ def status_page(session, note="", ok=True):
         internal_text = "på, men ingen inloggning sparad"
     else:
         internal_text = "på – inloggning " + admin_form.LOGIN_TEXT.get(login.get("status"), "sparad")
-        if st.get("internal_listings") is not None and login.get("status") == "ok":
-            internal_text += f", {st['internal_listings']} internannons(er) senast"
+        if ust.get("internal_listings") is not None and login.get("status") == "ok":
+            internal_text += f", {ust['internal_listings']} internannons(er) senast"
     smtp = ("utskick inställt" if os.environ.get("SMTP_SERVER") else "utskick saknas (SMTP)")
     smtp += " – till " + (", ".join(to) if to else "ingen mottagare!")
     pending = 0
-    for path in core.STATE_DIR.glob("pending_*.json"):
+    for path in core.state_dir().glob("pending_*.json"):
         try:
             pending += len(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -398,8 +473,10 @@ def config_page(session, raw=None, note="", ok=True, preview_html="", place_data
     """Return the form-based settings editor."""
     if raw is None:
         raw = read_raw()
-    form = admin_form.render(raw, place_data or places(), os.environ.get("BF_QUEUE_START"),
-                             os.environ.get("EMAIL_TO"),
+    main = core.current_user() == core.MAIN_USER
+    form = admin_form.render(raw, place_data or places(),
+                             os.environ.get("BF_QUEUE_START") if main else None,
+                             os.environ.get("EMAIL_TO") if main else None,
                              float(os.environ.get("BF_NOTIFY_INTERVAL_MINUTES") or 0),
                              core.load_login())
     buttons = f"""<div class="card" style="position:sticky;bottom:0;z-index:1">
@@ -437,6 +514,59 @@ Typer och krav: {esc(types)}.</p></div>
     return page("Avancerat", body, session, "/config/json")
 
 
+def users_page(session, note="", ok=True):
+    """Return the user administration page (administrators only)."""
+    me = SESSIONS[session]["user"]
+    users = core.read_users()
+    rows = [f'<div class="user"><b>{esc(core.MAIN_USER)}</b> <span class="muted">administratör (lösenord i .env)</span></div>']
+    for name in sorted(users):
+        if name == core.MAIN_USER:
+            continue
+        role = "administratör" if users[name].get("admin") else "användare"
+        has_config = core.config_path(name).exists()
+        actions = f"""<form method="post" action="/users" class="inline">{hidden(session)}
+<input type="hidden" name="username" value="{esc(name)}">
+<input type="password" name="password" placeholder="nytt lösenord" autocomplete="new-password">
+<button name="action" value="password" class="alt">Byt lösenord</button>
+<button name="action" value="toggle_admin" class="alt">{"Gör till användare" if users[name].get("admin") else "Gör till administratör"}</button>
+<label><input type="checkbox" name="confirm" value="1"> bekräfta</label>
+<button name="action" value="delete" class="alt">Ta bort</button></form>""" if name != me else '<span class="muted">(du)</span>'
+        rows.append(f'<div class="user"><b>{esc(name)}</b> <span class="muted">{role}'
+                    f'{"" if has_config else " · inga inställningar sparade"}</span>{actions}</div>')
+    body = f"""{message(note, ok)}
+<div class="card"><h1>Användare</h1>{"".join(rows)}
+<p class="hint muted">Varje användare har egna sökningar, mottagare, kötid och inloggning till
+internbyteskön, och ser bara sina egna inställningar. Administratörer kan även hantera användare och se loggen.
+"Ta bort" raderar användarens inställningar och historik permanent (kryssa i "bekräfta").</p></div>
+<div class="card"><h2>Lägg till användare</h2>
+<form method="post" action="/users">{hidden(session)}<input type="hidden" name="action" value="add">
+<p><label>Användarnamn<br><input class="field" type="text" name="username" autocapitalize="none"
+spellcheck="false" autocomplete="off" pattern="[a-z0-9][a-z0-9_.-]{{1,31}}"></label></p>
+<p><label>Lösenord (minst {MIN_PASSWORD} tecken)<br><input type="password" name="password" autocomplete="new-password"></label></p>
+<p><label>Mejladress (dit användarens mejl går)<br><input class="field" type="email" name="email"></label></p>
+<p><label><input type="checkbox" name="admin" value="1"> Administratör</label></p>
+<p><button>Lägg till</button></p>
+<p class="muted">Användarnamn: små bokstäver a–z, siffror, punkt, bindestreck och understreck, 2–32 tecken.</p>
+</form></div>"""
+    return page("Användare", body, session, "/users")
+
+
+def account_page(session, note="", ok=True):
+    """Return the page where users change their own password."""
+    me = SESSIONS[session]["user"]
+    if me == core.MAIN_USER:
+        form = ('<p class="muted">Ditt lösenord är ADMIN_PASSWORD i .env-filen på servern. '
+                'Ändra det där och starta om containern.</p>')
+    else:
+        form = f"""<form method="post" action="/account">{hidden(session)}
+<p><label>Nuvarande lösenord<br><input type="password" name="current" autocomplete="current-password"></label></p>
+<p><label>Nytt lösenord (minst {MIN_PASSWORD} tecken)<br><input type="password" name="new" autocomplete="new-password"></label></p>
+<p><label>Nytt lösenord igen<br><input type="password" name="again" autocomplete="new-password"></label></p>
+<p><button>Byt lösenord</button></p></form>"""
+    body = f"""{message(note, ok)}<div class="card"><h1>Konto: {esc(me)}</h1>{form}</div>"""
+    return page("Konto", body, session, "/account")
+
+
 def log_page(session):
     """Return the log page."""
     text = "\n".join(LOG) or "Ingen logg ännu."
@@ -471,11 +601,19 @@ class Handler(BaseHTTPRequestHandler):
                 or self.client_address[0])
 
     def session(self):
-        """Return the valid session token from the cookie, or None."""
+        """Return the valid session token from the cookie, or None.
+
+        A session ends when it expires, or when its user is deleted or
+        gets a new password or role.
+        """
         for part in (self.headers.get("Cookie") or "").split(";"):
             name, _, value = part.strip().partition("=")
-            if name == "bfadmin" and SESSIONS.get(value, 0) > time.time():
+            info = SESSIONS.get(value) if name == "bfadmin" else None
+            if not info:
+                continue
+            if info["expiry"] > time.time() and account_version(info["user"]) == info["version"]:
                 return value
+            SESSIONS.pop(value, None)
         return None
 
     def send_html(self, body, status=200, cookie=None):
@@ -556,6 +694,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_html(login_page())
             return
+        with core.as_user(SESSIONS[session]["user"]):
+            self.get_page(path, session)
+
+    def get_page(self, path, session):
+        """Serve a page to a logged-in user."""
+        is_admin = SESSIONS[session]["admin"]
         query = parse_qs(urlparse(self.path).query)
         note = query.get("msg", [""])[0]
         ok = query.get("ok", ["1"])[0] == "1"
@@ -565,8 +709,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(config_page(session, note=note, ok=ok))
         elif path == "/config/json":
             self.send_html(json_page(session, note=note, ok=ok))
-        elif path == "/log":
+        elif path == "/account":
+            self.send_html(account_page(session, note, ok))
+        elif path == "/log" and is_admin:
             self.send_html(log_page(session))
+        elif path == "/users" and is_admin:
+            self.send_html(users_page(session, note, ok))
         elif path == "/login":
             self.redirect("/")
         else:
@@ -596,7 +744,12 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(first(form, "csrf"), csrf_token(session)):
             self.send_html(page("Fel", "<p>Ogiltigt formulär, ladda om sidan.</p>"), 403)
             return
+        with core.as_user(SESSIONS[session]["user"]):
+            self.post_page(path, session, form)
 
+    def post_page(self, path, session, form):
+        """Handle a form from a logged-in user."""
+        is_admin = SESSIONS[session]["admin"]
         if path == "/logout":
             SESSIONS.pop(session, None)
             self.redirect("/login", "bfadmin=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict")
@@ -608,8 +761,88 @@ class Handler(BaseHTTPRequestHandler):
             self.config_form(session, form)
         elif path == "/config/json":
             self.config_json(session, form)
+        elif path == "/account":
+            self.change_password(session, form)
+        elif path == "/users" and is_admin:
+            self.manage_users(session, form)
         else:
             self.send_html(page("Saknas", "<p>Sidan finns inte.</p>", session), 404)
+
+    def change_password(self, session, form):
+        """Let a user change their own password."""
+        me = SESSIONS[session]["user"]
+        new = first(form, "new")
+        if me == core.MAIN_USER or not check_login(me, first(form, "current")):
+            self.redirect("/account?ok=0&msg=" + _q("Fel nuvarande lösenord."))
+            return
+        if len(new) < MIN_PASSWORD or new != first(form, "again"):
+            self.redirect("/account?ok=0&msg=" + _q(
+                f"Det nya lösenordet måste ha minst {MIN_PASSWORD} tecken och vara likadant båda gångerna."))
+            return
+        with _lock:
+            users = core.read_users()
+            users[me]["password"] = hash_password(new)
+            core.write_users(users)
+        # Keep this session, end the others.
+        SESSIONS[session]["version"] = account_version(me)
+        print(f"admin: {me} changed their password")
+        self.redirect("/account?msg=" + _q("Lösenordet är bytt."))
+
+    def manage_users(self, session, form):
+        """Add, change or delete users (administrators only)."""
+        me = SESSIONS[session]["user"]
+        action = first(form, "action")
+        name = first(form, "username").strip().lower()
+        password = first(form, "password")
+
+        def back(text, ok=True):
+            self.redirect("/users?" + ("" if ok else "ok=0&") + "msg=" + _q(text))
+
+        with _lock:
+            users = core.read_users()
+            if action == "add":
+                if not core.USERNAME_RE.fullmatch(name):
+                    return back("Ogiltigt användarnamn.", False)
+                if name == core.MAIN_USER or name in users:
+                    return back(f"Användaren {name} finns redan.", False)
+                if len(password) < MIN_PASSWORD:
+                    return back(f"Lösenordet måste ha minst {MIN_PASSWORD} tecken.", False)
+                email = first(form, "email").strip()
+                if email and not core.EMAIL_RE.fullmatch(email):
+                    return back("Ogiltig mejladress.", False)
+                users[name] = {"password": hash_password(password), "admin": bool(form.get("admin"))}
+                core.write_users(users)
+                starter = dict(STARTER, **({"email_to": [email]} if email else {}))
+                with core.as_user(name):
+                    save_config_text(json.dumps(starter, indent=2, ensure_ascii=False))
+                print(f"admin: {me} added user {name}")
+                return back(f"Användaren {name} är tillagd. Hen loggar in och gör sina inställningar.")
+            if name not in users or name in (core.MAIN_USER, me):
+                return back("Den användaren kan inte ändras här.", False)
+            if action == "password":
+                if len(password) < MIN_PASSWORD:
+                    return back(f"Lösenordet måste ha minst {MIN_PASSWORD} tecken.", False)
+                users[name]["password"] = hash_password(password)
+                core.write_users(users)
+                print(f"admin: {me} set a new password for {name}")
+                return back(f"Nytt lösenord för {name} är sparat.")
+            if action == "toggle_admin":
+                users[name]["admin"] = not users[name].get("admin")
+                core.write_users(users)
+                print(f"admin: {me} changed the role of {name}")
+                return back(f"{name} är nu {'administratör' if users[name]['admin'] else 'användare'}.")
+            if action == "delete":
+                if not form.get("confirm"):
+                    return back("Kryssa i \"bekräfta\" för att ta bort en användare.", False)
+                del users[name]
+                core.write_users(users)
+                for path in (core.config_path(name).parent, core.state_dir(name)):
+                    shutil.rmtree(path, ignore_errors=True)
+                _feeds.pop(name, None)
+                core.STATUS["users"].pop(name, None)
+                print(f"admin: {me} deleted user {name}")
+                return back(f"Användaren {name} och hens inställningar är borttagna.")
+        return back("Okänd åtgärd.", False)
 
     def login(self, form):
         """Check the password, with a limit on failed attempts."""
@@ -622,18 +855,21 @@ class Handler(BaseHTTPRequestHandler):
             print(f"admin: login blocked for {ip} (too many attempts)")
             self.send_html(login_page("För många försök. Vänta några minuter."), 429)
             return
-        if not check_password(first(form, "password")):
+        result = check_login(first(form, "username"), first(form, "password"))
+        if not result:
             FAILS.append((now, ip))
             print(f"admin: failed login from {ip}")
             time.sleep(1)
-            self.send_html(login_page("Fel lösenord."), 401)
+            self.send_html(login_page("Fel användarnamn eller lösenord."), 401)
             return
-        for token, expiry in list(SESSIONS.items()):
-            if expiry < now:
+        user, is_admin = result
+        for token, info in list(SESSIONS.items()):
+            if info["expiry"] < now:
                 del SESSIONS[token]
         token = secrets.token_urlsafe(32)
-        SESSIONS[token] = now + SESSION_HOURS * 3600
-        print(f"admin: login from {ip}")
+        SESSIONS[token] = {"expiry": now + SESSION_HOURS * 3600, "user": user,
+                           "admin": is_admin, "version": account_version(user)}
+        print(f"admin: {user} logged in from {ip}")
         cookie = (f"bfadmin={token}; Path=/; Max-Age={SESSION_HOURS * 3600}; "
                   f"HttpOnly; Secure; SameSite=Strict")
         self.redirect("/", cookie)
@@ -707,8 +943,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(config_page(session, raw, f"Fel: {e}", False,
                                        place_data=place_data), 400)
             return
-        with _lock:
-            _feed["data"] = None
+        forget_feed()
         self.save(text, action, "/config")
 
     def save(self, text, action, back):
@@ -718,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             self.redirect(back + "?ok=0&msg=" + _q(f"Kunde inte spara: {e}"))
             return
-        print("admin: config.json saved")
+        print(f"admin: {core.current_user()} saved their settings")
         if action == "save_run" and not core.RUN_LOCK.locked():
             core.WAKE.set()
             self.redirect("/?msg=" + _q("Sparat. Körningen startar."))

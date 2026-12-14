@@ -175,6 +175,21 @@ the public list is used until a new login is pasted. Settings:
 `queue_start` here is your internal queue date; it is used for the chance
 shown on internal listings (`Internko`, also usable as a type filter).
 
+### Users
+
+The admin page has users who log in with a username and password. The
+main user (`ADMIN_USER`, default `admin`, password `ADMIN_PASSWORD`) is
+an administrator and keeps `config.json` and the state directory, so a
+single-user setup works as before. Administrators add, change and delete
+other users under "Användare"; each user has their own settings, queries,
+recipients, queue dates and Mina sidor login, stored in
+`users/<name>/config.json` next to `config.json` and in
+`users/<name>/` in the state directory. Passwords are stored as salted
+scrypt hashes in `users.json` (mode 600). Every run checks all users;
+users without any recipient are skipped. Only administrators see the log,
+and `BF_QUEUE_START`/`EMAIL_TO` from the environment apply to the main
+user only.
+
 ### Admin page
 
 Set `ADMIN_PASSWORD` (at least 12 characters) in `.env` to start a small
