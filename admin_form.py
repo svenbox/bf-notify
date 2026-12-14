@@ -180,9 +180,10 @@ gå ut tas bort innan sammanfattningen skickas.</p>''')
                       f'<div class="grid">{boxes}</div></details>')
     extra = [d for d in d_names if d not in known and d not in by_muni]
     out.append(f'''<fieldset><legend>Stadsdelar</legend>{modes(f"{p}_districts_mode", d_mode, "stadsdelar")}
-<p class="hint">Stadsdelarna nedan är de som har annonser just nu, grupperade per kommun (klicka för att fälla ut).
-"Hela …" tar med kommunens alla stadsdelar, även sådana som får annonser senare. Vill du ha en stadsdel som
-inte har några annonser i dag, skriv den i fältet längst ner (stavning som på bostad.stockholm.se).</p>
+<p class="hint">Alla stadsdelar där Bostadsförmedlingen har förmedlat lägenheter sedan 2017, grupperade per kommun
+(klicka för att fälla ut). Siffran är antalet annonser just nu; (0) betyder inga i dag, men bevakningen gäller ändå.
+"Hela …" tar med kommunens alla stadsdelar, även helt nya. Saknas en stadsdel kan du skriva den i fältet längst ner
+(stavning som på bostad.stockholm.se).</p>
 {"".join(groups)}
 <div class="row"><label>Fler stadsdelar (kommaseparerade)
 <input type="text" class="wide" name="{p}_districts_extra" value="{esc(", ".join(extra))}"></label></div>

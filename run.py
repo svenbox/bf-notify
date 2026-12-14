@@ -372,16 +372,76 @@ def load_config(raw=None):
     return config
 
 
-def warn_unknown_places(config, apartments):
-    """Warn about municipality/district names not present in the feed.
+# ---------------------------------------------------------------------------
+# Known places
+# ---------------------------------------------------------------------------
+# All municipalities and districts, not only those with listings today:
+# from Bostadsförmedlingen's statistics (every area where apartments were
+# let since 2017, refreshed weekly) plus every place seen in the listings.
 
-    A misspelled name otherwise silently matches nothing. A correctly
-    spelled name can also be missing simply because there are no listings
-    there right now, so this is a warning, not an error.
+PLACES_FILE = "places.json"
+STATS_AREAS_URL = f"{BASE_URL}/statistik/data/omraden"
+STATS_QUEUES = ("Bostadskön", "Interna byteskön", "Värmdökön")
+STATS_FIRST_YEAR = 2017
+PLACES_REFRESH_DAYS = 7
+
+
+def known_places():
+    """Return {municipality: [districts]} of all known places, sorted."""
+    data = read_json(STATE_DIR / PLACES_FILE, {})
+    return {m: sorted(ds) for m, ds in sorted((data.get("places") or {}).items())}
+
+
+def update_known_places(apartments):
+    """Add places from the listings; refresh from the statistics weekly."""
+    data = read_json(STATE_DIR / PLACES_FILE, {})
+    places = {m: set(ds) for m, ds in (data.get("places") or {}).items()}
+    before = {m: set(ds) for m, ds in places.items()}
+    refreshed = data.get("refreshed")
+    stale = (not refreshed or date.fromisoformat(refreshed)
+             < date.today() - timedelta(days=PLACES_REFRESH_DAYS))
+    if stale:
+        try:
+            for year in range(STATS_FIRST_YEAR, date.today().year + 1):
+                for queue in STATS_QUEUES:
+                    r = session.get(STATS_AREAS_URL, params={"year": year, "queue": queue},
+                                    headers={"X-Requested-With": "XMLHttpRequest"}, timeout=30)
+                    if r.status_code != 200:
+                        continue
+                    for area in r.json():
+                        muni = (area.get("Kommun") or "").strip()
+                        for district in area.get("Stadsdelar") or []:
+                            if muni and district.strip():
+                                places.setdefault(muni, set()).add(district.strip())
+            refreshed = date.today().isoformat()
+            print(f"  Known places refreshed: {sum(len(d) for d in places.values())} districts")
+        except (requests.RequestException, ValueError) as e:
+            print(f"  Could not read the area list from the statistics: {e}", file=sys.stderr)
+        session.cookies.clear()
+    for apt in apartments:
+        muni, district = (apt.get("Kommun") or "").strip(), (apt.get("Stadsdel") or "").strip()
+        if muni and district:
+            places.setdefault(muni, set()).add(district)
+    if places != before or refreshed != data.get("refreshed"):
+        write_json(STATE_DIR / PLACES_FILE, {
+            "refreshed": refreshed,
+            "places": {m: sorted(ds) for m, ds in sorted(places.items())},
+        })
+
+
+def warn_unknown_places(config, apartments):
+    """Warn about municipality/district names that are not known places.
+
+    A misspelled name otherwise silently matches nothing. Known places are
+    those in the listings and in the statistics since 2017; a new area
+    can still be missing, so this is a warning, not an error.
     """
     present = {_norm(a.get("Kommun")) for a in apartments} | {
         _norm(a.get("Stadsdel")) for a in apartments
     }
+    for muni, districts in known_places().items():
+        present.add(_norm(muni))
+        present.update(_norm(d) for d in districts)
     for query in config["queries"]:
         names = []
         for kind in ("municipalities", "districts"):
@@ -392,8 +452,8 @@ def warn_unknown_places(config, apartments):
         for name in dict.fromkeys(names):
             if _norm(name) not in present:
                 print(
-                    f"Warning: query {query['id']}: {name!r} is not in any "
-                    f"current listing (misspelled?)",
+                    f"Warning: query {query['id']}: {name!r} is not a "
+                    f"known place (misspelled?)",
                     file=sys.stderr,
                 )
 
@@ -1411,6 +1471,10 @@ def _run_once():
     public = fetch_apartments({})
     STATUS["listings"] = len(public)
     print(f"  {len(public)} listing(s)")
+    try:
+        update_known_places(public)
+    except Exception:  # the list of places is only a help
+        traceback.print_exc()
     users = all_users()
     ok = True
     for user in users:

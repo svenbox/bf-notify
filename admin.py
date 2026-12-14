@@ -412,6 +412,14 @@ def places_help():
     return f'<div class="cols">{"".join(parts)}</div>'
 
 
+_SV_ORDER = str.maketrans({"å": "{", "ä": "|", "ö": "}", "é": "e", "ü": "u"})
+
+
+def sv_key(name):
+    """Sort key for Swedish names (å, ä, ö after z)."""
+    return name.lower().translate(_SV_ORDER)
+
+
 def places():
     """Return municipalities, districts and type counts from the feed."""
     try:
@@ -420,12 +428,18 @@ def places():
         print(f"admin: could not fetch listings: {e}")
         apartments = []
     muni_count = collections.Counter(a.get("Kommun") or "?" for a in apartments)
+    # All known places, also those without listings today (count 0).
+    known = core.known_places()
+    for muni in known:
+        muni_count.setdefault(muni, 0)
     by_muni = {}
-    for muni, _ in muni_count.most_common():
+    for muni in sorted(muni_count, key=lambda m: (-muni_count[m], sv_key(m))):
         districts = collections.Counter(
             a.get("Stadsdel") or "?" for a in apartments if (a.get("Kommun") or "?") == muni
         )
-        by_muni[muni] = dict(sorted(districts.items()))
+        for district in known.get(muni, []):
+            districts.setdefault(district, 0)
+        by_muni[muni] = dict(sorted(districts.items(), key=lambda kv: sv_key(kv[0])))
     type_count = collections.Counter(
         flag for a in apartments for flag in core.KNOWN_TYPES if a.get(flag)
     )
